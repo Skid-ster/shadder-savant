@@ -268,14 +268,14 @@ pub(crate) fn second() {
         return;
     }
     let now = crate::host::now_ms();
-    let mut retired = Vec::new();
+    let mut retired: Vec<(Kind, Heap)> = Vec::new();
     {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
         let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
         for slot in &mut pool.heaps {
             if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, pressure)) {
-                retired.extend(slot.take());
+                retired.extend(slot.take().map(|h| (Kind::Upload, h)));
                 if !pressure {
                     break;
                 }
@@ -283,31 +283,39 @@ pub(crate) fn second() {
         }
     }
     if !retired.is_empty() {
-        retire_uploads(retired);
+        retire_heaps(retired);
     }
 }
 
-/// Releasing a 128 MiB heap may block in the driver. Keep the sweep off the
-/// presentation thread, with a bounded backlog and a synchronous fallback.
-fn retire_uploads(heaps: Vec<Heap>) {
+/// Releasing a heap may block in the driver (WDDM destruction), for tens of
+/// milliseconds. Keep it off the threads that translate and submit, with a
+/// bounded backlog and a synchronous fallback.
+fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     use std::sync::{OnceLock, mpsc};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
-            release(Kind::Upload, Some(heap));
+    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<(Kind, Heap)>>>> = OnceLock::new();
+    let release_all = |batch: Vec<(Kind, Heap)>| {
+        for (kind, heap) in batch {
+            destroy(kind, heap);
         }
     };
     let worker = REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("larp-upload-release".into())
+        std::thread::Builder::new().name("larp-heap-release".into())
             .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
     });
-    match worker {
-        Some(tx) => match tx.try_send(heaps) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => release_all(batch),
-        },
-        None => release_all(heaps),
+    let Some(tx) = worker else { return release_all(heaps) };
+    let batch = match tx.try_send(heaps) {
+        Ok(()) => return,
+        Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => batch,
+    };
+    if crate::list::translating() {
+        // A full backlog is backpressure, not a reason to enter the driver
+        // on a thread the frame waits for.
+        if let Err(mpsc::SendError(batch)) = tx.send(batch) {
+            release_all(batch);
+        }
+    } else {
+        release_all(batch);
     }
 }
 
@@ -500,11 +508,17 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
 }
 
 fn release(kind: Kind, released: Option<Heap>) {
-    if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+    if let Some(heap) = released {
+        retire_heaps(vec![(kind, heap)]);
     }
+}
+
+/// Drops a heap now: the host's release, counted.
+fn destroy(kind: Kind, heap: Heap) {
+    debug_assert!(!crate::list::translating(), "a translator destroys a heap");
+    crate::hostmem::heap_of_pieces_gone(kind.place(), heap.size);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(heap);
 }
 
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {

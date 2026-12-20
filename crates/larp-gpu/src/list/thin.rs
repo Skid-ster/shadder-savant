@@ -48,7 +48,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
@@ -324,7 +324,11 @@ impl Front {
             return;
         }
         held(&READY).push_back(recording.clone());
-        WORK.notify_one();
+        // Only a parked worker needs the wake: the count is kept under
+        // READY, so one about to wait is already counted here.
+        if IDLE.load(Relaxed) != 0 {
+            WORK.notify_one();
+        }
     }
 
     fn close(&mut self) {
@@ -448,6 +452,9 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Workers parked on [`WORK`], changed only under [`READY`]: a push that
+/// reads 0 therefore cannot miss one about to wait.
+static IDLE: AtomicUsize = AtomicUsize::new(0);
 
 // Ordinary hand-offs stay FIFO. A worker draining a long background list
 // checks for blocked submissions only between complete chunks (#811).
@@ -523,6 +530,8 @@ fn trace_us() -> u64 {
 
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Kept at most; past this a finished list is dropped as before.
+const BACKS_MOST: usize = 256;
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -830,12 +839,30 @@ impl Recording {
                     if let Some(t) = &mut inner.trace {
                         t.resume(std::time::Instant::now());
                     }
-                    if inner.back == 0 {
-                        let b = back_list(self.kind) as usize;
-                        inner.back = b;
-                        self.back_ptr.store(b, Release);
-                    }
-                    back = inner.back as This;
+                    let had = inner.back;
+                    // Take the back-list off `self.inner`: a pool miss
+                    // makes a list in the driver, and the recording
+                    // thread (hand_over) and the other translators need
+                    // this lock to hand over and to complete chunks.
+                    drop(inner);
+                    back = if had != 0 {
+                        had as This
+                    } else {
+                        let made = back_list(self.kind) as usize;
+                        let mut inner = held(&self.inner);
+                        if inner.back == 0 {
+                            inner.back = made;
+                            self.back_ptr.store(made, Release);
+                            made as This
+                        } else {
+                            // A thread that finishes first published one:
+                            // ours is spare.
+                            let published = inner.back as This;
+                            drop(inner);
+                            keep_back(made);
+                            published
+                        }
+                    };
                     (chunk, false)
                 }
             };
@@ -861,15 +888,7 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
-            let keep = {
-                let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            keep_back(inner.back);
         }
         // A partial recording can still refer to its words while close flushes it.
         give_back(inner.take_all());
@@ -883,6 +902,18 @@ impl Drop for Recording {
 /// A list of ours, closed (opened by its stream's first call, a reset).
 /// One kept is taken only if its host list is of the type `kind`'s queue
 /// takes ([`compute_for`]).
+/// Returns a finished list to the pool, or drops it past [`BACKS_MOST`].
+fn keep_back(back: usize) {
+    let mut backs = held(&BACKS);
+    if backs.len() < BACKS_MOST {
+        backs.push(back);
+        return;
+    }
+    drop(backs);
+    // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+    unsafe { drop(Box::from_raw(back as *mut List)) };
+}
+
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
     let kept = {
@@ -905,6 +936,12 @@ fn back_list(kind: u32) -> This {
 thread_local! {
     /// This thread is one of ours that translates.
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is one of ours that translates. Its time is the
+/// frame's, so it never runs a driver release itself.
+pub(crate) fn translating() -> bool {
+    TRANSLATOR.try_with(std::cell::Cell::get).unwrap_or(false)
 }
 
 fn threads() -> usize {
@@ -957,7 +994,9 @@ fn start() {
                         if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
                             break r;
                         }
+                        IDLE.fetch_add(1, Relaxed);
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        IDLE.fetch_sub(1, Relaxed);
                     }
                 };
                 while let Some(next) = recording.run_slice(true) {
