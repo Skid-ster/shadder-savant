@@ -1,0 +1,22 @@
+[package]
+name = "fast-bcpack"
+version = "0.2.0"
+authors = ["Sergey Aksenov <sergeax@gmail.com>"]
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Fast decoder for Xbox Series BCPack (MDU rANS) BC1-BC5, BC6H and BC7 texture streams"
+repository = "https://github.com/SergeAx/fast-bcpack"
+readme = "README.md"
+keywords = ["bcpack", "xbox", "rans", "texture", "decompression"]
+categories = ["compression", "game-development", "multimedia::images"]
+include = ["src/**", "examples/**", "tests/**", "tools/gen_tables.py", "README.md", "THIRD_PARTY_NOTICES.md", "LICENSE-*"]
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1

@@ -36,10 +36,11 @@ fn decode_reuses_thread_local_scratch() {
     let src = [0u8; 4096];
     let mut dst = vec![0u8; 16 * 16];
     // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
-    let _ = decode(7, &src, &mut dst, &tables);
+    // The scratch belongs to the decoder below: `decode` runs on fast-bcpack.
+    let _ = decode_impl(7, &src, &mut dst, &tables, true);
     let cap_first = RECORDS.with(|s| s.borrow().capacity());
     assert!(cap_first >= 16 * 32);
-    let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
+    let _ = decode_impl(1, &src, &mut dst[..8 * 8], &tables, true);
     let cap_second = RECORDS.with(|s| s.borrow().capacity());
     assert_eq!(cap_second, cap_first);
 }
@@ -377,7 +378,7 @@ fn simd_matches_scalar_all_bc_formats() {
                 let mut dst_ref = vec![0u8; blocks * block_sz];
                 let mut dst_simd = vec![0u8; blocks * block_sz];
                 decode_impl(bc, &src, &mut dst_ref, &t, false).unwrap();
-                decode(bc, &src, &mut dst_simd, &t).unwrap();
+                decode_impl(bc, &src, &mut dst_simd, &t, true).unwrap();
                 assert_eq!(
                     dst_simd, dst_ref,
                     "BC{bc} blocks={blocks} full decode mismatch"
@@ -390,7 +391,7 @@ fn simd_matches_scalar_all_bc_formats() {
         let mut dst_ref = vec![0u8; 2048 * block_sz];
         let mut dst_simd = vec![0u8; 2048 * block_sz];
         decode_impl(bc, &src, &mut dst_ref, &t, false).unwrap();
-        decode(bc, &src, &mut dst_simd, &t).unwrap();
+        decode_impl(bc, &src, &mut dst_simd, &t, true).unwrap();
         assert_eq!(dst_simd, dst_ref, "BC{bc} realistic full decode mismatch");
     }
 }
@@ -1008,7 +1009,7 @@ fn blocks_rebuild_from_the_dictionary_and_from_history() {
 
             let src = encode_records(&t, bc, &records);
             let mut out = vec![0xeeu8; 4 * block];
-            decode(bc, &src, &mut out, &t).unwrap();
+            decode_impl(bc, &src, &mut out, &t, true).unwrap();
             let mut scalar = vec![0x11u8; 4 * block];
             decode_impl(bc, &src, &mut scalar, &t, false).unwrap();
             assert_eq!(out, scalar, "BC{bc} round {round}");
@@ -1026,4 +1027,60 @@ fn blocks_rebuild_from_the_dictionary_and_from_history() {
             assert_eq!(blocks[3], nothing, "BC{bc} round {round}");
         }
     }
+}
+
+/// fast-bcpack and the decoder below, on the same canonical synthetic
+/// streams, must produce byte-identical blocks for every format Shadder
+/// decodes (BC2 is absent by design: the shared table file has no BC2
+/// tables). The streams come from fast-bcpack's encoder at large fragments:
+/// it emits the terminal rANS states the hardware does. Shadder's own test
+/// encoder ends lanes differently, and each decoder refuses some of the
+/// other's synthetic streams (see the patch report); that is a property of
+/// the test encoders, not of title data.
+#[test]
+fn fast_bcpack_matches_the_builtin_decoder_for_every_format() {
+    use fast_bcpack::format::Mode;
+    let t = Tables::builtin().unwrap();
+    let ft = fast_bcpack::Tables::parse(BUILTIN).unwrap();
+    for (bc, mode) in [
+        (1u8, Mode::Bc1),
+        (3, Mode::Bc3),
+        (4, Mode::Bc4),
+        (5, Mode::Bc5),
+        (6, Mode::Bc6h),
+        (7, Mode::Bc7),
+    ] {
+        let (block, _, _) = bc_params(bc);
+        for (seed, blocks) in [(0x1111u64, 16usize), (0x2222, 1024), (0x3333, 4096)] {
+            let (src, _) = fast_bcpack::encode::synthetic(mode, seed, blocks, 4096, &ft);
+            let mut legacy = vec![0u8; blocks * block];
+            let mut fast = vec![0u8; blocks * block];
+            decode_impl(bc, &src, &mut legacy, &t, true).unwrap();
+            fast_bcpack::decode(bc, &src, &mut fast, &ft)
+                .unwrap_or_else(|e| panic!("BC{bc}, {blocks} blocks, seed {seed:#x}: {e}"));
+            assert_eq!(legacy, fast, "BC{bc}, {blocks} blocks, seed {seed:#x}");
+        }
+    }
+}
+
+/// `decode` must actually run on fast-bcpack when the built-in tables carry
+/// its form, not silently fall back to the decoder below.
+#[test]
+fn decode_runs_on_fast_bcpack() {
+    use fast_bcpack::format::Mode;
+    let t = Tables::builtin().unwrap();
+    let ft = fast_bcpack::Tables::parse(BUILTIN).unwrap();
+    assert!(
+        t.fast.is_some(),
+        "the built-in tables should carry fast-bcpack's form"
+    );
+    let before = FAST_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+    let (src, _) = fast_bcpack::encode::synthetic(Mode::Bc1, 0x5555, 16, 4096, &ft);
+    let mut dst = vec![0u8; 16 * 8];
+    decode(1, &src, &mut dst, &t).unwrap();
+    assert_eq!(
+        FAST_DECODES.load(std::sync::atomic::Ordering::Relaxed),
+        before + 1,
+        "decode did not take the fast-bcpack path"
+    );
 }

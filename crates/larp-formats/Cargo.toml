@@ -7,5 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# BCPack block rebuild / rANS hot paths (MIT OR Apache-2.0), vendored at
+# vendor/fast-bcpack so the fork builds from a clean clone.
+fast-bcpack = { path = "../../vendor/fast-bcpack" }
+
 [lints]
 workspace = true

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use or build on this project, please credit it as below."
+type: software
+title: "fast-bcpack"
+abstract: "Fast decoder for Xbox Series BCPack (MDU rANS) texture streams, a fork of bcpack-rs."
+authors:
+  - given-names: Sergey
+    family-names: Aksenov
+    alias: SergeAx
+repository-code: "https://github.com/SergeAx/fast-bcpack"
+url: "https://github.com/SergeAx/fast-bcpack"
+license:
+  - MIT
+  - Apache-2.0
+references:
+  - type: software
+    title: "bcpack-rs"
+    authors:
+      - given-names: Ahmet
+        family-names: Dedeler
+        alias: Ahmet-Dedeler
+        website: "https://ahmetdedeler.com"
+    repository-code: "https://github.com/Ahmet-Dedeler/bcpack-rs"

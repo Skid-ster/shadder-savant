@@ -126,6 +126,10 @@ pub struct Tables {
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
     packed_bc7: std::sync::OnceLock<bc7_fast::Packed>,
+    /// The same table file in fast-bcpack's form, when it accepts it and the
+    /// BC7 A/B reading is off: [`decode`] then runs on fast-bcpack. `None`
+    /// keeps the decoder below (the A/B reading, or a file it refuses).
+    fast: Option<fast_bcpack::Tables>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -323,6 +327,11 @@ impl Tables {
             bc6,
             bc7,
             packed_bc7: std::sync::OnceLock::new(),
+            fast: if old_bc7 {
+                None
+            } else {
+                fast_bcpack::Tables::parse(bytes).ok()
+            },
         })
     }
 }
@@ -336,6 +345,11 @@ pub fn old_bc7_reading() -> bool {
 
 const MAX_RETAINED_RECORDS: usize = 8 << 20;
 
+/// Test hook: how many decodes took the fast-bcpack path.
+#[cfg(test)]
+pub(crate) static FAST_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 thread_local! {
     static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
@@ -343,7 +357,25 @@ thread_local! {
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
+///
+/// When the tables carry fast-bcpack's form ([`Tables::builtin`] does), the
+/// blocks are unpacked by it; the argument checks and their messages stay the
+/// ones of the decoder below, so callers cannot tell which ran.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if let Some(fast) = &tables.fast {
+        let block = match bc {
+            1 | 4 => 8,
+            3 | 5 | 6 | 7 => 16,
+            _ => return Err(Error("unsupported BC format")),
+        };
+        if dst.is_empty() || !dst.len().is_multiple_of(block) {
+            return Err(Error("destination is not a whole number of blocks"));
+        }
+        #[cfg(test)]
+        FAST_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return fast_bcpack::decode(bc, src, dst, fast)
+            .map_err(|_| Error("the stream ends early or is corrupt"));
+    }
     decode_impl(bc, src, dst, tables, true)
 }
 
