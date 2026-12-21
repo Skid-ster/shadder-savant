@@ -186,12 +186,107 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// announcement order, per [`SPAN`]-byte stripe of the heap. P1 (#5707):
+/// concurrent `written` calls otherwise race each other's write-combining
+/// stores over overlapping ranges; but two ranges that share no stripe share
+/// no byte, so they need not wait for each other (the lockless disjoint
+/// writes of ButterCreme's `LARP_HEAPFEED_LOCKLESS`). Any overlap lies in one
+/// stripe (a range spanning a boundary holds every stripe it touches), so
+/// overlapping writes still meet on a stripe and land in announcement order.
+/// Taken while the feed's lock is still held (so lock order matches decision
+/// order) and released after the bytes land and drain; never the reverse
+/// order (the feed's lock is never acquired while one is held).
+const ORDER_STRIPES: usize = 64;
+
+/// One stripe's order, on a cache line of its own: writers in different
+/// stripes never touch the same line.
+#[repr(align(64))]
+struct OrderStripe(std::sync::Mutex<()>);
+
+static WRITE_ORDER: [OrderStripe; ORDER_STRIPES] =
+    [const { OrderStripe(std::sync::Mutex::new(())) }; ORDER_STRIPES];
+
+/// The stripes `[from, to)` (`from < to`) touches, as bits of a [`ORDER_STRIPES`]
+/// mask (index `(at / SPAN) & (ORDER_STRIPES - 1)`).
+#[inline]
+fn order_mask(ranges: impl Iterator<Item = (usize, usize)>) -> u64 {
+    let mut mask = 0u64;
+    for (from, to) in ranges {
+        if from >= to {
+            continue;
+        }
+        let (lo, hi) = (from / SPAN, (to - 1) / SPAN);
+        if hi - lo + 1 >= ORDER_STRIPES {
+            return u64::MAX;
+        }
+        for stripe in lo..=hi {
+            mask |= 1u64 << (stripe & (ORDER_STRIPES - 1));
+        }
+    }
+    mask
+}
+
+/// Maximum stripe guards held inline before spilling to the heap: a range
+/// usually touches one or two.
+const ORDER_INLINE: usize = 8;
+
+/// The stripe orders of one announcement's in-place writes, held until all
+/// their bytes have landed.
+pub(super) struct WriteOrder {
+    inline: [Option<std::sync::MutexGuard<'static, ()>>; ORDER_INLINE],
+    spilled: Vec<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl WriteOrder {
+    /// Takes the orders of every stripe in `mask`, lowest first (so two
+    /// announcements holding several can never deadlock).
+    fn lock(mask: u64) -> WriteOrder {
+        let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; ORDER_INLINE] =
+            std::array::from_fn(|_| None);
+        let mut spilled = Vec::new();
+        let mut held = 0;
+        for stripe in 0..ORDER_STRIPES {
+            if mask & (1u64 << stripe) == 0 {
+                continue;
+            }
+            let guard = WRITE_ORDER[stripe].0.lock().unwrap_or_else(|e| e.into_inner());
+            if held < ORDER_INLINE {
+                inline[held] = Some(guard);
+                held += 1;
+            } else {
+                spilled.push(guard);
+            }
+        }
+        WriteOrder { inline, spilled }
+    }
+
+    /// Like [`lock`](WriteOrder::lock), but gives up (holding nothing) if any
+    /// stripe is held: for tests of disjointness.
+    #[cfg(test)]
+    fn try_lock(mask: u64) -> Option<WriteOrder> {
+        let mut inline: [Option<std::sync::MutexGuard<'static, ()>>; ORDER_INLINE] =
+            std::array::from_fn(|_| None);
+        let mut spilled = Vec::new();
+        let mut held = 0;
+        for stripe in 0..ORDER_STRIPES {
+            if mask & (1u64 << stripe) == 0 {
+                continue;
+            }
+            match WRITE_ORDER[stripe].0.try_lock() {
+                Ok(guard) => {
+                    if held < ORDER_INLINE {
+                        inline[held] = Some(guard);
+                        held += 1;
+                    } else {
+                        spilled.push(guard);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(WriteOrder { inline, spilled })
+    }
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -330,11 +425,19 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// The card-buffer memcpy order of writes decided in place, for the heap
+/// offsets `ranges` they touch (P1, #5707): take while the feed's lock is
+/// still held, hold across the bytes landing and draining. Never acquire the
+/// feed's lock while this is held.
+pub(super) fn write_order(ranges: impl Iterator<Item = (usize, usize)>) -> WriteOrder {
+    WriteOrder::lock(order_mask(ranges))
+}
+
+/// [`write_order`] without waiting: `None` (holding nothing) if a stripe a
+/// range touches is held. For tests of disjointness.
+#[cfg(test)]
+pub(super) fn try_write_order(ranges: impl Iterator<Item = (usize, usize)>) -> Option<WriteOrder> {
+    WriteOrder::try_lock(order_mask(ranges))
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -384,6 +487,104 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    /// Stripe bases kept apart so tests running together never hold each
+    /// other's stripes.
+    const DISJOINT_BASE: usize = 5 * SPAN;
+    const BOUNDARY_BASE: usize = 10 * SPAN;
+
+    #[test]
+    fn order_mask_names_every_stripe_a_range_touches() {
+        assert_eq!(super::order_mask([(0, 16)].into_iter()).count_ones(), 1);
+        // Ranges in different stripes must not share an order.
+        assert_eq!(super::order_mask([(0, 16), (SPAN, SPAN + 16)].into_iter()).count_ones(), 2);
+        // A range across a boundary holds both stripes.
+        assert_eq!(super::order_mask([(SPAN - 8, SPAN + 8)].into_iter()).count_ones(), 2);
+        assert_eq!(super::order_mask(std::iter::empty()), 0);
+        // A range covering every stripe is all of them, without walking it.
+        assert_eq!(super::order_mask([(0, super::ORDER_STRIPES * SPAN)].into_iter()), u64::MAX);
+    }
+
+    #[test]
+    fn a_write_in_another_stripe_does_not_wait() {
+        let held = super::write_order([(DISJOINT_BASE, DISJOINT_BASE + 16)].into_iter());
+        assert!(
+            super::try_write_order([(DISJOINT_BASE + SPAN, DISJOINT_BASE + SPAN + 16)].into_iter())
+                .is_some(),
+            "a write in another stripe must not wait for this one"
+        );
+        assert!(
+            super::try_write_order([(DISJOINT_BASE + 8, DISJOINT_BASE + 24)].into_iter()).is_none(),
+            "a write in the same stripe must wait"
+        );
+        drop(held);
+        assert!(
+            super::try_write_order([(DISJOINT_BASE + 8, DISJOINT_BASE + 24)].into_iter()).is_some()
+        );
+    }
+
+    #[test]
+    fn a_range_across_a_stripe_boundary_holds_both() {
+        let held = super::write_order([(BOUNDARY_BASE - 8, BOUNDARY_BASE + 8)].into_iter());
+        assert!(
+            super::try_write_order([(BOUNDARY_BASE + 16, BOUNDARY_BASE + 32)].into_iter()).is_none()
+        );
+        assert!(
+            super::try_write_order([(BOUNDARY_BASE - 16, BOUNDARY_BASE - 8)].into_iter()).is_none()
+        );
+        assert!(
+            super::try_write_order([(BOUNDARY_BASE + SPAN, BOUNDARY_BASE + SPAN + 8)].into_iter())
+                .is_some()
+        );
+        drop(held);
+    }
+
+    /// Many threads writing overlapping ranges of a few stripes through the
+    /// order: the bytes must be exactly the serial replay of the order the
+    /// writes were taken in (each logged under its guard).
+    #[test]
+    fn concurrent_writers_bytes_match_the_serial_replay() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 300;
+        const STRIPES: usize = 4;
+        const LEN: usize = STRIPES * SPAN;
+        let buffer = vec![0u8; LEN];
+        let base = buffer.as_ptr() as usize;
+        let log: std::sync::Mutex<Vec<(usize, usize, u8)>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let log = &log;
+                s.spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t as u64 + 1);
+                    for round in 0..ROUNDS {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let stripe = (x as usize) % STRIPES;
+                        let from = stripe * SPAN + ((x >> 8) as usize) % (SPAN / 2);
+                        let to = from + 64 + ((x >> 20) as usize) % 512;
+                        let value = (t * 31 + round) as u8;
+                        let _order = super::write_order([(from, to)].into_iter());
+                        log.lock().unwrap().push((from, to, value));
+                        // SAFETY: overlapping writes of these threads are
+                        // excluded by the order guard (same stripe), disjoint
+                        // ones touch no shared byte; no `&mut` outlives the guard.
+                        let dst =
+                            unsafe { std::slice::from_raw_parts_mut((base + from) as *mut u8, to - from) };
+                        dst.fill(value);
+                    }
+                });
+            }
+        });
+        let mut expected = vec![0u8; LEN];
+        for (from, to, value) in log.into_inner().unwrap() {
+            expected[from..to].fill(value);
+        }
+        assert_eq!(
+            buffer, expected,
+            "concurrent bytes differ from the serial replay of their order"
+        );
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {

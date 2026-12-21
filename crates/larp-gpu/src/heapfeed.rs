@@ -2220,11 +2220,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         // `LARP_HEAP_DIRECT`: the memcpy order taken while the feed's lock
         // is still held (P1: concurrent announcements' bytes land in
         // decision order, never interleaved), the epoch entered under it
-        // too so the cut waits for these bytes.
+        // too so the cut waits for these bytes. The order is per stripe of
+        // the heap: announcements in disjoint stripes write at the same
+        // time.
         let direct = if in_place.is_empty() {
             None
         } else {
-            Some((direct::write_order(), direct::writing(in_place.len())))
+            let ranges = in_place.iter().map(|&(from, _, len)| (from - start, from - start + len));
+            Some((direct::write_order(ranges), direct::writing(in_place.len())))
         };
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
