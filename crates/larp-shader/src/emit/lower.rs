@@ -918,6 +918,42 @@ pub(super) struct Readers {
     pub(super) insts: HashMap<Value, Vec<Site>>,
     /// The descriptors built from what a load loads.
     taken: HashMap<Site, HashSet<Site>>,
+    /// The resource descriptors each scalar load builds, for
+    /// [`Lower::descriptor_data`].
+    desc_uses: DescriptorUses,
+}
+
+/// The resource descriptors each scalar load builds, in
+/// `Resources::descriptors` order: [`Lower::descriptor_data`] asks this of a
+/// load (and of the loads that read the same address) at every descriptor
+/// load, and scanning every descriptor there made the question grow with the
+/// square of the program's size. Built once per lowering.
+#[derive(Default)]
+struct DescriptorUses {
+    by_load: HashMap<Site, Vec<(Site, u8)>>,
+}
+
+impl DescriptorUses {
+    fn of(res: &Resources) -> Self {
+        let mut by_load: HashMap<Site, Vec<(Site, u8)>> = HashMap::new();
+        for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+            // The scan takes the first leaf of a descriptor that reads a load.
+            let mut seen: Vec<Site> = Vec::new();
+            for leaf in d.source.leaves() {
+                if let Source::Loaded { load, first } = *leaf
+                    && !seen.contains(&load)
+                {
+                    seen.push(load);
+                    by_load.entry(load).or_default().push((d.site, first));
+                }
+            }
+        }
+        Self { by_load }
+    }
+
+    fn get(&self, of: Site) -> &[(Site, u8)] {
+        self.by_load.get(&of).map(Vec::as_slice).unwrap_or(&[])
+    }
 }
 
 impl Readers {
@@ -926,6 +962,7 @@ impl Readers {
             phis: HashMap::new(),
             insts: HashMap::new(),
             taken: HashMap::new(),
+            desc_uses: DescriptorUses::of(res),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -955,6 +992,7 @@ impl Readers {
             phis: HashMap::new(),
             insts: HashMap::new(),
             taken: HashMap::new(),
+            desc_uses: DescriptorUses::default(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -9531,18 +9569,8 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let readers = self.readers;
+        let uses = |of: Site| readers.desc_uses.get(of).iter().copied();
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };

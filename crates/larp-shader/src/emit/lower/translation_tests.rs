@@ -200,3 +200,58 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+// The descriptors a scalar load builds, precomputed once, are what the
+// per-load scan of every descriptor found: same entries, same order (the
+// first leaf of a descriptor that reads the load, and only `Loaded` leaves,
+// only resource descriptors).
+#[test]
+fn descriptor_uses_are_the_scan_in_order() {
+    use crate::resource::{Descriptor, Resources, Role, Site, Source};
+
+    let loaded = |load: Site, first: u8| Source::Loaded { load, first };
+    let phi = |args: Vec<Source>| Source::Phi { block: 0, args };
+    let descriptors = vec![
+        Descriptor { site: (10, 0), role: Role::Resource, source: loaded((1, 0), 0) },
+        // A sampler's descriptor is not a use.
+        Descriptor { site: (10, 1), role: Role::Sampler, source: loaded((1, 0), 0) },
+        // The first leaf reading a load wins, depth first.
+        Descriptor {
+            site: (10, 2),
+            role: Role::Resource,
+            source: phi(vec![loaded((1, 0), 1), loaded((1, 0), 2)]),
+        },
+        Descriptor {
+            site: (10, 3),
+            role: Role::Resource,
+            source: phi(vec![loaded((2, 0), 0), loaded((1, 0), 0)]),
+        },
+        // A `Fetched` leaf is not a `Loaded` one.
+        Descriptor { site: (10, 4), role: Role::Resource, source: Source::Fetched { load: (1, 0), first: 0 } },
+        Descriptor { site: (10, 5), role: Role::Resource, source: Source::Constant(vec![1, 2, 3]) },
+    ];
+    let res = Resources { descriptors, ..Resources::default() };
+    let uses = super::DescriptorUses::of(&res);
+    for of in [(1, 0), (2, 0), (3, 0)] {
+        let scanned: Vec<(Site, u8)> = res
+            .descriptors
+            .iter()
+            .filter(|d| d.role == Role::Resource)
+            .filter_map(|d| {
+                d.source.leaves().into_iter().find_map(|l| match *l {
+                    Source::Loaded { load, first } if load == of => Some((d.site, first)),
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(uses.get(of), scanned.as_slice(), "uses of {of:?}");
+    }
+    // Many descriptors of other loads do not weigh on a lookup's answer.
+    let many: Vec<Descriptor> = (0..4096)
+        .map(|k| Descriptor { site: (20, k), role: Role::Resource, source: loaded((7, k), 0) })
+        .collect();
+    let res = Resources { descriptors: many, ..Resources::default() };
+    let uses = super::DescriptorUses::of(&res);
+    assert_eq!(uses.get((7, 11)).len(), 1);
+    assert!(uses.get((9, 9)).is_empty());
+}
