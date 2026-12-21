@@ -1,5 +1,7 @@
 # SHADDER v10.0 — Next-Gen PC Runtime & Launcher
 
+> **This fork: Shadder Savant.** Tuned and patched for one machine - see [SAVANT.md](SAVANT.md) for the exact hardware, measured results, honest struggles and the patch branches. Everything upstream below is unchanged.
+
 **SHADDER v10.0** is a high-performance Windows PC runtime and modern glassmorphic launcher engineered for crisp **>= 720p / 800p internal rendering**, full **DLSS, Intel XeSS 3.0 & AMD FSR 3.1.6** upscaling with **2x / 3x / 4x Multi-Frame Generation** (including RTX 20 & 30 series GPUs), disciplined **6 GB & 8 GB VRAM streaming**, and **Ultimate Edition + Trainer Mod Menu** support out of the box.
 
 - **Latest Release Download:** https://github.com/shadder6/SHADDER/releases/tag/v10.0
