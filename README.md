@@ -29,7 +29,7 @@ The frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLi
 | `feat/stream-budget-cap` | `b25f106` | conformance runner: synthetic RDNA2 program -> DXIL -> per-dword compare against CPU references on WARP and the card |
 | `perf/translator-locks` | `7d04611` | keep driver work off translating threads (base of the above) |
 
-All Rust suites are green (`larp-gpu`: 568 passed / 19 ignored; `larp-loader`: 35 passed).
+All Rust suites are green (`larp-gpu`: 601 passed at `11fd25d` / `dfb8699` - the earlier 568 figure is stale; `larp-loader`: 35 passed).
 
 ### Measured notes (the short version)
 
@@ -37,6 +37,7 @@ All Rust suites are green (`larp-gpu`: 568 passed / 19 ignored; `larp-loader`: 3
 - The famous **28.15 fps reference is dead** - the exact settings re-measured at 26.45 median. Run-to-run spread is +/-3-4 fps and dominates small knobs.
 - `LARP_DEFER_LISTS=0` and 12 in-world workers each lower *median* prep by ~25% in both run orders, but fps medians did not improve and the hitch tail got heavier - not adopted as a default.
 - Per-draw prep (us/draw) is the honest comparator across runs: ~3.0-4.6 us/draw depending on config and machine state.
+- Shader translation is dominated by lowering: lower ~52%, bitcode ~26%, structure ~13%, so lowering plus its optimiser is ~78% of a translation (`9dd6d84`).
 
 ### Known issues and struggles
 
@@ -47,7 +48,7 @@ All Rust suites are green (`larp-gpu`: 568 passed / 19 ignored; `larp-loader`: 3
 
 ### The Savant loop
 
-A scheduled 40-minute loop drives audits, patches, tests and documentation overnight; its queue and
+A scheduled 2-hour loop drives audits, patches, tests and documentation overnight; its queue and
 log live outside the repo in the OpenCode temp directory (`state/savant-queue.md`,
 `state/savant-log.md`), with the measurement ledger at `state/shadder-ledger.md`.
 

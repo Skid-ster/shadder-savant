@@ -50,8 +50,11 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
 | `bab93f6` | heapfeed per-stripe write orders for disjoint in-place copies | 13 tests; behind `LARP_HEAP_DIRECT` (opt-in) |
 | `3626316` | PSO wait bounded: newest frame owns the budget, atomic request+claim | root cause of the 3.9 s hitch; suite 591 passed |
 | `dc04240` | TLS layout-decode cache + O(1) shape compare (`tablefill.rs`, `draw.rs`) | release bench: decode 3.7x, shape compare 33.6x |
+| `dfb8699` | cardmem idle-chunk residency ledger behind `LARP_CARD_LEDGER` (16 MiB chunks, Evict/MakeResident, frame pin) | pure ledger, default off; red 5 -> green 15; suite 601; no `Evict` exists in `cardmem.rs` yet - in-game must show lower card_mb with refused/no_room not rising and flat paging waits |
+| `11fd25d` | descriptor: 16 stripes for RANGED/RANGED_ENTRIES/RANGED_PLACED, `met` moved out of the index lock (`stage.rs`) | red at `RANGED_SHARDS=1` (both disjointness tests fail), suite 601; maker/maker collisions ~16x lower - saving is reasoned, not measured (in-game A/B via `Looked`/`Searched`/`MetWhileMade`) |
+| `9dd6d84` | always-on per-stage translation timing accumulator (`emit/mod.rs`), bitcode carved out of lower | stock binary within 3% of the instrumented run; release corpus (1,035 containers, two runs): lower 51.7/52.5%, bitcode 25.5/26.1%, structure 13.5/12.2%, ir ~4.7%, resource ~3.4% - lowering plus its optimiser is ~78% of a translation; 74.6 ms/container; larp-shader 184 passed |
 
-## Knob verdicts (2026-12-21, two pairs, both orders, insertq-only exe `CC77F37E`)
+## Knob verdicts (2026-12-21, two pairs, both orders, insertq-only exe `CC77F37E` - older revision, see version skew below)
 
 | knob | verdict | us/draw (normal / reversed) | prep (normal / reversed) | what is claimed |
 |---|---|---|---|---|
@@ -62,12 +65,28 @@ Honesty caveats: hitch counts contradict across orders for both knobs (150 vs 17
 RELEASE_HELD; 112 vs 136 then 101 vs 88 for VIEW_MIRROR) - they are noise, not evidence. fps medians
 moved both ways and stay inside the run-to-run spread.
 
-Measurement rule (2026-12-21, `shadder-pair-v2.ps1`): same-order repeats give a noise floor of
-~2.4%, so a pair is only graded on a `margin = 2 x noise` (~4.8%): HOLD unless both orders agree in
-sign and every per-draw delta clears the margin. Under that rule **both knobs above grade HOLD** -
-the VIEW_MIRROR default flip is kept because it is reversible (`LARP_OPT_VIEW_MIRROR=0`), not because
-the evidence is stronger than HOLD. The in-window draws drift (47-179% in the saved runs) must be
-fixed before any ~3% effect is trusted.
+## Measurement rules (2026-12-21)
+
+- **Margin = 2x noise.** Same-order repeats give a noise floor of ~2.4% (`shadder-pair-v2.ps1`), so a
+  pair is graded on `margin = 2 x noise` (~4.8%): HOLD unless both orders agree in sign and every
+  per-draw delta clears the margin. ADOPT if the mean is <= -margin; REJECT if >= +margin or the run
+  is INVALID / GPU-stalled / draws mismatch > 5% (`shadder-ledger.md:157-158`).
+- **Matched-draw ruler.** Cluster the union of both legs' draws, pick the largest mode with N=12 per
+  leg, and grade us/draw medians with margin = 2x noise. N=12 is justified by resampling 26 legs
+  (2-sigma ~5.6% fits a 6% margin; at N=9 it does not). The old +/-10% band could select nothing and
+  its noise floor was computed on full-window us/draw, so workload drift poisoned the margin itself
+  (worst pooled same-order spread 97.79% -> ~196% margin -> guaranteed HOLD)
+  (`shadder-ledger.md:220-224`, `state/shadder-pair-matched.ps1`, `method-matched-ruler.md`).
+  Limits: cannot fix order/slot bias, cannot create samples, never pool noise across workload modes.
+- **Version skew.** The installed `shadder-v11-engine.exe` (`CC77F37E`) is the release build of an
+  OLDER commit than the source tree - line tables differ in ~11 files (host.rs 17485 vs 17375,
+  tablefill.rs 789 vs 580). Exe-vs-exe pairs (`3A683AF2` vs `CC77F37E`) are cross-revision and
+  INVALID; discard them. Same-exe knob pairs are unaffected (both legs are one binary), but they are
+  baseline-relative to that older exe. Fix: rebuild both sides from one commit with the same
+  profile/flags and verify line tables match before measuring (`shadder-ledger.md:213-218`).
+- Under that rule **both knobs below grade HOLD** - the VIEW_MIRROR default flip is kept because it is
+  reversible (`LARP_OPT_VIEW_MIRROR=0`), not because the evidence is stronger than HOLD. The in-window
+  draws drift (47-179% in the saved runs) must be fixed before any ~3% effect is trusted.
 
 ## Open blockers
 
@@ -80,13 +99,26 @@ fixed before any ~3% effect is trusted.
 - **fast-bcpack in-game A/B** (`78a01d2`): pending - confirm with `LARP_CARD_TIMES`
   (`Phase::Unpack`, us/draw) and one `LARP_DSTORAGE_CACHE_CHECK=1` session
   (`impl-fast-bcpack.md` §4.6, §5.6).
-- **Shader cache switch** (`dd3a97d`): pending - the live consumer is still the directory cache
-  (`larp-gpu/src/shader_cache.rs`, `static CACHE` at `:27`); the switch diff and rollback are in
-  `impl-shader-cache.md` §5, and the offline benchmark is still to do.
+- **Shader cache switch** (`dd3a97d`, `9074d8b`): pending - the live consumer is still the directory
+  cache (`larp-gpu/src/shader_cache.rs`, `static CACHE` at `:27`); the store is selectable via
+  `LARP_SHADER_CACHE_PACK` but default off (rollback = unset). Switch diff and rollback in
+  `impl-shader-cache.md` §5, `impl-packcache-switch.md`; the offline benchmark is still to do.
+- **RANGED shard saving** (`11fd25d`): reasoned, not measured. Needs an in-game A/B read from the
+  `Looked`/`Searched`/`MetWhileMade` counters; the red control is `RANGED_SHARDS=1`.
+- **Cardmem ledger** (`dfb8699`): in-game check pending - must show lower card_mb with refused/no_room
+  not rising and flat paging waits. No `Evict` path exists in `cardmem.rs` yet, so the ledger alone
+  cannot free memory.
+- **Lowering hot spot** (`9dd6d84`): lowering plus its optimiser is ~78% of a translation (lower
+  ~52%, bitcode ~26%, structure ~13%); the heaviest lowering stage is the next target and is still
+  under investigation. The earlier 51 ms/program does not reproduce today (74.6 ms/container stock).
+- **Blobs flake**: `pipeline::blobs::tests::flush_waits_for_writes_on_every_shard` fails
+  intermittently, also in isolation - a real intermittent failure under investigation, not a retry
+  (`savant-log.md:181`).
 - **BCPack test-encoder interop** (`impl-fast-bcpack.md` §2b): the two synthetic encoders disagree on
   terminal rANS state/padding, so Shadder's test stream generator cannot validate fast-bcpack (and vice
   versa); the old unit tests must keep running on `decode_impl`. This is not evidence about title data -
   the 48-stream HolyRoses corpus passes with Shadder's table file against GDK-validated expectations.
+  Cleanup of the test encoders waits for the in-game A/B of `78a01d2`.
 - **Ray reconstruction**: `ray_reconstruction = on` rendered the world pure white (ledger 09:52,
   `screen-white.png`); off rendered correctly at 23.8 fps / 18.85 ms prep / 4000 draws. In-world numbers
   taken with RR on are invalid for comparison; the "RR on" kept-config line above is unresolved.
