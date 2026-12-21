@@ -17,6 +17,9 @@
 
 mod submitzones;
 mod submitahead;
+/// Work for a list that a thread of ours does while the title records (the
+/// heap buffer-view pass; design only, not wired).
+mod aside;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

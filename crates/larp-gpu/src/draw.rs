@@ -9550,6 +9550,67 @@ mod picks_tests {
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
     }
+
+    /// The same slots, updated the same way, in one fixed order: what the
+    /// pass beside a list must reproduce of the inline one.
+    fn fixed_looks() -> Vec<(u32, Option<Picked<u32>>)> {
+        let a = Arc::new(7u32);
+        let b = Arc::new(9u32);
+        let pick = |copy: &Arc<u32>, from, to, watch, entry| {
+            Some(Picked {
+                copy: Some((copy.clone(), from, to)),
+                watch,
+                entry,
+            })
+        };
+        vec![
+            (0, pick(&a, 16, 48, (0, 64), None)),
+            (1, pick(&a, 32, 96, (0, 128), Some(3))),
+            (2, pick(&b, 4, 8, (0, 16), None)),
+            (3, None),
+            (5, pick(&a, 0, 8, (0, 64), None)),
+            (1, None),
+            (0, pick(&b, 64, 128, (0, 256), Some(3))),
+        ]
+    }
+
+    fn sweep(looks: Vec<(u32, Option<Picked<u32>>)>) -> Vec<(u32, u64, u64)> {
+        let mut picks = Picks::<u32>::default();
+        for (slot, now) in looks {
+            picks.update(slot, now);
+        }
+        snap_sorted(&mut picks)
+    }
+
+    #[test]
+    fn the_pass_beside_makes_the_same_spans_as_inline() {
+        let inline = sweep(fixed_looks());
+        let beside = crate::aside::Pending::new(0, || sweep(fixed_looks())).take();
+        assert_eq!(beside, inline);
+    }
+
+    #[test]
+    fn refreshes_keep_their_place_across_two_frames() {
+        // The list's steps, in recorded order.
+        let mut steps: Vec<u32> = Vec::new();
+        // Frame 1: the pass begins, then the list records a step behind it,
+        // and only then is the pass's result spliced in.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let mut pending = crate::aside::Pending::new(steps.len(), move || {
+            let _ = wait.recv();
+            vec![10, 11]
+        });
+        steps.push(20);
+        go.send(()).unwrap();
+        pending.splice(&mut steps);
+        assert_eq!(steps, [10, 11, 20]);
+        // Frame 2: a step before the pass, the pass, then one after it.
+        steps.push(25);
+        let mut pending = crate::aside::Pending::new(steps.len(), || vec![30]);
+        steps.push(40);
+        pending.splice(&mut steps);
+        assert_eq!(steps, [10, 11, 20, 25, 30, 40]);
+    }
 }
 
 #[cfg(test)]
