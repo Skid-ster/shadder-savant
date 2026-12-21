@@ -1246,6 +1246,10 @@ struct Built {
     /// word was found from (`[0; 4]` for none / past the heap's end).
     prior: bool,
     layout: u64,
+    /// The shape id of the list's entries (`crate::tablefill::entries_with_shape`):
+    /// equal ids mean the same parsed sequence, so a rebuild from the list
+    /// before compares one word instead of every entry.
+    shape_id: u64,
     records: Vec<[u64; 4]>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
@@ -1421,6 +1425,7 @@ impl Built {
     fn reuse(&mut self) {
         self.made = false;
         self.prior = false;
+        self.shape_id = 0;
         self.owed = 0;
         self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
@@ -6741,6 +6746,7 @@ impl State {
             && built.heap == heap_key
             && built.writes == writes;
         let prior = !stands && std::mem::take(&mut built.prior);
+        let mut shape_id = 0;
         let count = if stands {
             built.count
         } else {
@@ -6749,7 +6755,9 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            tablefill::entries(described, &mut built.entries)?
+            let (count, shape) = tablefill::entries_with_shape(described, &mut built.entries)?;
+            shape_id = shape;
+            count
         };
         let persistent = matches!(described, Described::Persistent(_));
         if persistent {
@@ -6780,10 +6788,11 @@ impl State {
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            // One word when both lists have a shape id, else every entry.
+            let same_shape = (shape_id != 0 && built.shape_id == shape_id && built.entries.len() == built.before.len())
+                || (built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0));
+            let from_before = from_before && count == built.count && same_shape;
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6870,7 +6879,8 @@ impl State {
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            (built.counts, built.count, built.layout, built.shape_id, built.made) =
+                (now, count, layout, shape_id, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);

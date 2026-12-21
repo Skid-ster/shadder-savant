@@ -26,7 +26,7 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -169,6 +169,120 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     Some(count)
 }
 
+/// Number of direct-mapped slots in each recording thread's layout cache.
+const LAYOUT_CACHE_SLOTS: usize = 64;
+
+/// The next shape id. A decode that misses the cache takes one; a hit keeps
+/// the one its slot was filled with, so equal ids mean the same parsed
+/// sequence.
+static NEXT_LAYOUT_SHAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A decoded layout, as [`entries_with_shape`] keeps it. The key samples the
+/// layout: its address, which set of run bytes it is read as, its header word
+/// (slot count and all five run lengths) and its first and last entry words.
+#[derive(Default)]
+struct CachedLayout {
+    layout: u64,
+    persistent: bool,
+    header: u64,
+    first_last: u64,
+    count: u32,
+    shape_id: u64,
+    entries: Vec<u32>,
+}
+
+thread_local! {
+    static LAYOUT_CACHE: RefCell<Box<[CachedLayout; LAYOUT_CACHE_SLOTS]>> =
+        RefCell::new(Box::new(std::array::from_fn(|_| CachedLayout::default())));
+}
+
+#[inline]
+fn layout_cache_index(layout: u64, persistent: bool) -> usize {
+    let mixed = (layout >> 4) ^ (layout >> 11) ^ (layout >> 19) ^ u64::from(persistent);
+    (mixed as usize) & (LAYOUT_CACHE_SLOTS - 1)
+}
+
+/// The runs a layout's header word gives (`+8`: the u16 slot count, then the
+/// bytes +10, +11, +12, +13, +15), read as the title's fill of a transient
+/// table or its writer of a persistent one does.
+#[inline]
+fn parse_runs_from_header(header: u64, persistent: bool) -> (u32, [(u32, u32); 3]) {
+    let count = (header & 0xFFFF) as u32;
+    let b10 = ((header >> 16) & 0xFF) as u32;
+    let b11 = ((header >> 24) & 0xFF) as u32;
+    let b12 = ((header >> 32) & 0xFF) as u32;
+    let b13 = ((header >> 40) & 0xFF) as u32;
+    let b15 = ((header >> 56) & 0xFF) as u32;
+    let runs = if persistent {
+        [(SRV, b10 + b11), (UAV, b12 + b13), (CBV, b15)]
+    } else {
+        [(SRV, b11), (UAV, b13), (CBV, b15)]
+    };
+    (count, runs)
+}
+
+/// [`entries`], and a non-zero `shape_id` token for the exact parsed entry
+/// sequence, so consecutive fills can compare shapes in O(1). The decode of a
+/// layout this thread has already read is kept in a direct-mapped TLS cache;
+/// a hit returns the same entries and the same shape id as the decode that
+/// filled the slot. None for no description or no layout.
+pub(crate) fn entries_with_shape(described: Described, out: &mut Vec<u32>) -> Option<(u32, u64)> {
+    let (layout, persistent) = match described {
+        Described::None => return None,
+        Described::Transient(layout) => (layout, false),
+        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
+    };
+    if layout == 0 {
+        return None;
+    }
+    // SAFETY: a layout the title's fill or table object names, title data that
+    // lives as long as the program or the object using it (+8..+16 holds the
+    // u16 slot count and all five run-length bytes).
+    let header = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let (_, runs) = parse_runs_from_header(header, persistent);
+    let total_words: u32 = runs.iter().map(|r| r.1).sum();
+    let first_last = if total_words == 0 {
+        0
+    } else {
+        // SAFETY: `total_words > 0` words follow at `layout + 24`.
+        let first = unsafe { ((layout + 24) as *const u32).read_unaligned() };
+        let last_off = 24 + u64::from(total_words - 1) * 4;
+        // SAFETY: within the layout's `total_words` word table.
+        let last = unsafe { ((layout + last_off) as *const u32).read_unaligned() };
+        u64::from(first) | (u64::from(last) << 32)
+    };
+    let idx = layout_cache_index(layout, persistent);
+    let hit = LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let slot = &mut cache[idx];
+        (slot.shape_id != 0
+            && slot.layout == layout
+            && slot.persistent == persistent
+            && slot.header == header
+            && slot.first_last == first_last)
+            .then(|| {
+                out.extend_from_slice(&slot.entries);
+                (slot.count, slot.shape_id)
+            })
+    });
+    if let Some(shape) = hit {
+        return Some(shape);
+    }
+    // A miss decodes by the same code the uncached path uses.
+    let start = out.len();
+    let count = entries(described, out)?;
+    let shape_id = NEXT_LAYOUT_SHAPE_ID.fetch_add(1, Relaxed);
+    LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let slot = &mut cache[idx];
+        slot.entries.clear();
+        slot.entries.extend_from_slice(&out[start..]);
+        (slot.layout, slot.persistent, slot.header, slot.first_last) = (layout, persistent, header, first_last);
+        (slot.count, slot.shape_id) = (count, shape_id);
+    });
+    Some((count, shape_id))
+}
+
 /// The malformed layout path compacts the valid entries in the same order.
 #[cold]
 fn append_valid_entries(layout: u64, count: u32, runs: [usize; 3], out: &mut Vec<u32>) {
@@ -226,6 +340,101 @@ mod layout_tests {
         layout[13] = 2;
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
+    }
+
+    fn make_layout(count: u16, srvs: &[u16], uavs: &[u16], cbvs: &[u16]) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[8..10].copy_from_slice(&count.to_le_bytes());
+        buf[11] = srvs.len() as u8;
+        buf[13] = uavs.len() as u8;
+        buf[15] = cbvs.len() as u8;
+        let mut off = 24;
+        for &k in srvs.iter().chain(uavs).chain(cbvs) {
+            buf[off..off + 4].copy_from_slice(&(u32::from(k) << 16).to_le_bytes());
+            off += 4;
+        }
+        buf
+    }
+
+    #[test]
+    fn tls_layout_cache_preserves_shape_id_and_invalidates_on_mutation() {
+        let mut layout = make_layout(8, &[0, 2], &[4], &[6, 7]);
+        let ptr = layout.as_ptr() as u64;
+        let mut out1 = Vec::new();
+        let (count1, shape1) = entries_with_shape(Described::Transient(ptr), &mut out1).unwrap();
+        assert_eq!(count1, 8);
+        assert_ne!(shape1, 0);
+        assert_eq!(out1, [0, 2, UAV << CLASS_SHIFT | 4, CBV << CLASS_SHIFT | 6, CBV << CLASS_SHIFT | 7]);
+
+        // The same layout again: a hit (a miss allocates a fresh shape id),
+        // and the entries are the ones the uncached path reads.
+        let mut out2 = Vec::new();
+        let (count2, shape2) = entries_with_shape(Described::Transient(ptr), &mut out2).unwrap();
+        assert_eq!(count2, 8);
+        assert_eq!(shape2, shape1, "unchanged layout must hit the cache and return the same shape id");
+        assert_eq!(out2, out1);
+        let mut plain = Vec::new();
+        assert_eq!(entries(Described::Transient(ptr), &mut plain), Some(8));
+        assert_eq!(plain, out1, "the cached path must agree with the uncached one");
+
+        // A rewritten layout at the same address (its header and its words):
+        // a fresh decode, a fresh shape.
+        layout.copy_from_slice(&make_layout(8, &[1, 3], &[4], &[7]));
+        let mut out3 = Vec::new();
+        let (count3, shape3) = entries_with_shape(Described::Transient(ptr), &mut out3).unwrap();
+        assert_eq!(count3, 8);
+        assert_ne!(shape3, shape1, "a mutated layout must not answer with the old shape id");
+        assert_eq!(out3, [1, 3, UAV << CLASS_SHIFT | 4, CBV << CLASS_SHIFT | 7]);
+    }
+
+    #[test]
+    #[ignore = "manual microbenchmark: run with --ignored --nocapture"]
+    fn bench_layout_cache_and_shape_compare() {
+        use std::time::Instant;
+        let mut layout = vec![0u8; 24 + 64 * 4];
+        layout[8..10].copy_from_slice(&64u16.to_le_bytes());
+        (layout[11], layout[13], layout[15]) = (32, 16, 16);
+        for (i, k) in (0..64u16).enumerate() {
+            layout[24 + 4 * i..28 + 4 * i].copy_from_slice(&(u32::from(k) << 16).to_le_bytes());
+        }
+        let ptr = layout.as_ptr() as u64;
+        let n = 2_000_000;
+        let mut out = Vec::new();
+        entries_with_shape(Described::Transient(ptr), &mut out);
+        out.clear();
+        let t = Instant::now();
+        for _ in 0..n {
+            entries(Described::Transient(ptr), &mut out);
+            out.clear();
+        }
+        let uncached = t.elapsed();
+        let t = Instant::now();
+        for _ in 0..n {
+            entries_with_shape(Described::Transient(ptr), &mut out);
+            out.clear();
+        }
+        let cached = t.elapsed();
+        let a: Vec<u32> = (0..64).collect();
+        let b = a.clone();
+        let t = Instant::now();
+        let mut same = 0u64;
+        for _ in 0..n {
+            same += u64::from(a.iter().zip(&b).all(|(x, y)| x == y));
+        }
+        let elementwise = t.elapsed();
+        let (sa, sb) = (same | 1, same | 1);
+        let t = Instant::now();
+        let mut x = sa;
+        for i in 0..n {
+            // (One operand varies so the compare is not folded out of the loop.)
+            x ^= i as u64;
+            same += u64::from(x == sb);
+        }
+        let shape = t.elapsed();
+        println!(
+            "64-entry layout, {n} decodes: uncached={uncached:?} cached={cached:?}; 64-entry shape compare: elementwise={elementwise:?} shape_id={shape:?} ({same} {:?})",
+            std::hint::black_box((sa, sb))
+        );
     }
 }
 
