@@ -61,21 +61,25 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
 
 ## Kept configuration
 
-SHADDER source build (fat LTO, CGU=1, mimalloc, unwind), `LARP_IN_WORLD_PIPELINE_WORKERS=8`,
+SHADDER source build (fat LTO, CGU=1, mimalloc, unwind), `LARP_IN_WORLD_PIPELINE_WORKERS=12`
+(favored over 8 in both orders; the combination run is pending), `LARP_DEFER_LISTS=0` (prep -26% in
+both orders; fps unconfirmed),
 DLSS ultra performance, ray reconstruction on, crowd/traffic 0%, texture detail one step down,
 `small_cull_threshold 2`, frame gen off, Reflex on, tearing on. The A/B script sets
 `frame_rate = 60` for measurement and restores `settings.ini` afterwards.
 
 ## Rejected knobs (all measured, but several against a now-dead reference)
 
-The 28.15 reference anchored many of these verdicts - a challenger audit has queued fresh
-adjacent pairs for the ones decided within noise (workers, `DEFER_LISTS`, subrender, cull).
+The challenger audit found several verdicts were anchored to the dead 28.15 reference. Re-tested:
+`DEFER_LISTS=0` (prep -26% in both orders - keep for prep, no fps claim) and in-world workers 12
+(favored over 8 in both orders). Both are now kept-config candidates; subrender and cull re-tests
+are still queued.
 
 | knob | fps |
 |---|---|
 | `LARP_THIN_CORES=1` | 21.35 |
 | `lod_scale` 0.25 | 21.5 |
-| `LARP_DEFER_LISTS=0` | 26.2 then 24.9 |
+| `LARP_DEFER_LISTS=0` | 26.2 then 24.9 (re-tested: prep -26% in both orders, keep for prep) |
 | 8 maker threads | 25.05 |
 | `LARP_SUBMIT_AHEAD=1` | 23.35 |
 | subrender 6 | 26.25 |
