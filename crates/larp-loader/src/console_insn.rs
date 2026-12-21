@@ -23,6 +23,10 @@
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
+// `insertq` sites patched into calls to SSE2 thunks.
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+mod insertq_thunk;
+
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -490,7 +494,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// Serializes `clwb` and `insertq` patches, including protection changes on
+/// shared pages.
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -516,6 +521,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         // which Windows said is readable.
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
+    }
+    // A different thread may have installed the call while we copied the
+    // instruction window. Check the live opcode before trusting the decode.
+    // SAFETY: the processor fetched the byte at RIP on this page.
+    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+        return -1;
     }
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
@@ -626,6 +637,12 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: `ctx.Rip` is the instruction the processor ran,
+                // `next` the address after it. A failed patch leaves the
+                // site emulated, as below.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -891,6 +908,24 @@ fn host_has_clzero() -> bool {
     }
 }
 
+/// Whether the host processor has SSE4a (`extrq`, `insertq`; CPUID leaf
+/// `0x8000_0001`, ECX bit 6).
+#[cfg(windows)]
+fn host_has_sse4a() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext < 0x8000_0001 {
+            return false;
+        }
+        std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 6) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Whether load-time `clzero` loop patching is enabled (`LARP_PATCH_CLZERO`,
 /// on by default when the host CPU lacks `CLZERO`).
 #[cfg(windows)]
@@ -1131,6 +1166,9 @@ pub(crate) unsafe fn patch_clzero_loops(
     base: usize,
     info: &larp_pe::ImageInfo,
 ) -> anyhow::Result<usize> {
+    // Reads `LARP_PATCH_INSERTQ` before any title code runs, so the
+    // exception path never touches the environment.
+    insertq_thunk::configure();
     if host_has_clzero() {
         return Ok(0);
     }
@@ -1367,5 +1405,109 @@ mod clzero_patch_tests {
             }
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(all(test, windows))]
+mod insertq_patch_tests {
+    use super::*;
+
+    /// `insertq xmm1, xmm2, 8, 0x18; ret` at a 16-byte boundary, in this
+    /// binary's image code. Never called: only its address is used.
+    #[unsafe(naked)]
+    extern "system" fn immediate_fixture() {
+        core::arch::naked_asm!(
+            "int3",
+            ".p2align 4",
+            ".byte 0xf2,0x0f,0x78,0xca,8,24",
+            "ret",
+        )
+    }
+
+    /// `insertq xmm1, xmm2, 16, 56; ret`: a field past bit 63, which no
+    /// native thunk can do (the emulator drops the high bits).
+    #[unsafe(naked)]
+    extern "system" fn past_bit_63_fixture() {
+        core::arch::naked_asm!(
+            "int3",
+            ".p2align 4",
+            ".byte 0xf2,0x0f,0x78,0xca,16,56",
+            "ret",
+        )
+    }
+
+    /// An image with no sections: enough for the load-time step to run and
+    /// read the switch without touching any title memory.
+    fn empty_image() -> larp_pe::ImageInfo {
+        larp_pe::ImageInfo {
+            machine: 0,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: Vec::new(),
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    /// The load-time step, as the loader runs it (it reads the switch).
+    fn configure() {
+        let info = empty_image();
+        // SAFETY: no sections, so none of `base`'s memory is read.
+        assert_eq!(unsafe { patch_clzero_loops(0, &info) }.unwrap(), 0);
+    }
+
+    /// One fault at `at`, as the vectored handler sees it: a context for the
+    /// instruction with the field's source register set.
+    fn fault(at: u64) -> (i32, u64) {
+        // SAFETY: CONTEXT is plain data.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = at;
+        // SAFETY: a synthetic context; the site is readable image code.
+        unsafe {
+            ctx.Anonymous.FltSave.XmmRegisters[2].Low = 0xAB;
+            let status = emulate(&mut ctx);
+            (status, ctx.Rip)
+        }
+    }
+
+    /// The second fault of a site the first patched resumes at the call, so
+    /// the thunk runs instead of another exception.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_second_insertq_fault_resumes_at_its_native_thunk() {
+        configure();
+        let at = (immediate_fixture as *const () as u64 + 1).next_multiple_of(16);
+        // The first execution may patch the site and still emulates it.
+        let _ = fault(at);
+        assert_eq!(fault(at), (-1, at));
+        // SAFETY: the site is image code.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 6) };
+        assert_eq!(bytes[0], 0xE8, "the site should be a call to its thunk");
+    }
+
+    /// A field no thunk can do stays emulated: the instruction is untouched
+    /// and execution steps over it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_field_past_bit_63_stays_emulated() {
+        configure();
+        let at = (past_bit_63_fixture as *const () as u64 + 1).next_multiple_of(16);
+        assert_eq!(fault(at), (-1, at + 6));
+        // SAFETY: the site is image code.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 6) };
+        assert_eq!(bytes, [0xF2, 0x0F, 0x78, 0xCA, 16, 56]);
     }
 }
