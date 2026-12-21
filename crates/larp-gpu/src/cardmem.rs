@@ -599,6 +599,136 @@ pub(crate) fn tight_budget() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// The size of one chunk of a long-lived card heap in the residency ledger
+/// ([`Ledger`]): 16 MiB, as Sandbar's card pool.
+pub const CHUNK_BYTES: u64 = 16 << 20;
+
+/// One chunk of a long-lived card heap in the ledger ([`Ledger`]).
+#[derive(Debug, Clone, Copy)]
+struct Chunk {
+    /// Card users of it now: objects, and lists in flight that read it.
+    users: u32,
+    /// On the card; false: evicted (its bytes and CPU mapping stand).
+    resident: bool,
+    /// When it last had no user, in milliseconds of the caller's clock.
+    quiet_since: Option<u64>,
+    /// The frame a user last took it in.
+    last_frame: Option<u64>,
+}
+
+/// What the ledger asks of the device for a chunk ([`Ledger`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// `ID3D12Device::Evict` the chunk's pageable.
+    Evict(usize),
+    /// `ID3D12Device::MakeResident` it again.
+    MakeResident(usize),
+}
+
+/// The idle-chunk residency ledger for long-lived card heaps
+/// (`state/proposals/hunt-memory.md` #1, prototyped in
+/// `hunt_memory_ledger_test.rs`).
+///
+/// Each chunk of a heap counts its users. A chunk with no user for
+/// `idle_ms` is evicted: its contents and CPU mapping stay, its card memory
+/// does not. The next use makes it resident again. A chunk a user took in
+/// the current frame is never evicted for that frame, however idle it looks:
+/// a list recorded this frame may still read it.
+///
+/// Pure: the caller passes the time and the frame, and wraps the returned
+/// [`Act`]s in `ID3D12Device::Evict` / `MakeResident`. Kept behind
+/// [`ledger_on`], default off.
+pub struct Ledger {
+    chunks: Vec<Chunk>,
+    idle_ms: u64,
+    frame: u64,
+}
+
+impl Ledger {
+    /// A ledger of `chunks` chunks, all resident, each evicted after
+    /// `idle_ms` without a user.
+    pub fn new(chunks: usize, idle_ms: u64) -> Self {
+        Ledger {
+            chunks: vec![Chunk { users: 0, resident: true, quiet_since: Some(0), last_frame: None }; chunks],
+            idle_ms,
+            frame: 0,
+        }
+    }
+
+    /// The frame the users and the evictions below belong to. Call at the
+    /// frame's start.
+    pub fn begin_frame(&mut self, frame: u64) {
+        self.frame = frame;
+    }
+
+    /// A card user takes chunk `i`: it must be resident, and it stops being
+    /// idle. The act to make it resident, if it was evicted.
+    pub fn retain(&mut self, i: usize) -> Option<Act> {
+        let frame = self.frame;
+        let c = &mut self.chunks[i];
+        c.users += 1;
+        c.quiet_since = None;
+        c.last_frame = Some(frame);
+        (!c.resident).then(|| {
+            c.resident = true;
+            Act::MakeResident(i)
+        })
+    }
+
+    /// The last user of chunk `i` goes at `now` (milliseconds).
+    pub fn release(&mut self, i: usize, now: u64) {
+        let c = &mut self.chunks[i];
+        assert!(c.users > 0, "chunk {i} released with no user");
+        c.users -= 1;
+        if c.users == 0 {
+            c.quiet_since = Some(now);
+        }
+    }
+
+    /// What to evict at `now`: resident chunks with no user, quiet for
+    /// `idle_ms`, and not needed this frame. An evicted chunk is not
+    /// evicted twice.
+    pub fn tick(&mut self, now: u64) -> Vec<Act> {
+        let (idle, frame) = (self.idle_ms, self.frame);
+        let mut acts = Vec::new();
+        for (i, c) in self.chunks.iter_mut().enumerate() {
+            if c.resident
+                && c.users == 0
+                && c.last_frame != Some(frame)
+                && c.quiet_since.is_some_and(|since| now.saturating_sub(since) >= idle)
+            {
+                c.resident = false;
+                c.quiet_since = None;
+                acts.push(Act::Evict(i));
+            }
+        }
+        acts
+    }
+
+    /// Whether chunk `i` is on the card.
+    pub fn resident(&self, i: usize) -> bool {
+        self.chunks[i].resident
+    }
+}
+
+/// Whether the ledger runs: `LARP_CARD_LEDGER=1` (`on`), default off.
+pub fn ledger_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = ledger_wanted(std::env::var("LARP_CARD_LEDGER").ok().as_deref());
+        tracing::info!(on, "card memory: idle-chunk residency ledger (LARP_CARD_LEDGER, default off)");
+        on
+    })
+}
+
+/// A `LARP_CARD_LEDGER` value: only `1` / `on` turn the ledger on.
+fn ledger_wanted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -809,5 +939,71 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    // The idle-chunk residency ledger (`state/proposals/hunt-memory.md` #1),
+    // its four prototype groups plus the frame pin and the flag.
+
+    #[test]
+    fn an_idle_chunk_is_evicted_once_after_the_idle_time() {
+        let mut l = Ledger::new(3, 5_000);
+        assert_eq!(l.tick(4_999), vec![]);
+        assert_eq!(l.tick(5_000), vec![Act::Evict(0), Act::Evict(1), Act::Evict(2)]);
+        assert_eq!(l.tick(60_000), vec![], "an evicted chunk is not evicted twice");
+    }
+
+    #[test]
+    fn a_live_user_pins_its_chunk_past_the_idle_time() {
+        let mut l = Ledger::new(2, 1_000);
+        assert_eq!(l.retain(0), None);
+        assert_eq!(l.tick(10_000), vec![Act::Evict(1)]);
+        l.release(0, 10_000);
+        // The frame the user took it in is pinned; the next may evict.
+        l.begin_frame(1);
+        assert_eq!(l.tick(10_999), vec![]);
+        assert_eq!(l.tick(11_000), vec![Act::Evict(0)]);
+    }
+
+    #[test]
+    fn a_use_after_eviction_makes_the_chunk_resident_once() {
+        let mut l = Ledger::new(1, 0);
+        assert_eq!(l.tick(0), vec![Act::Evict(0)]);
+        assert_eq!(l.retain(0), Some(Act::MakeResident(0)));
+        assert!(l.resident(0));
+        assert_eq!(l.retain(0), None, "already resident");
+        l.release(0, 1);
+        l.release(0, 1);
+        // Two users released: the second release is the one that makes it idle.
+        l.begin_frame(1);
+        assert_eq!(l.tick(1), vec![Act::Evict(0)]);
+    }
+
+    #[test]
+    fn a_chunk_with_a_live_user_is_never_in_an_eviction_list() {
+        let mut l = Ledger::new(2, 0);
+        l.retain(1);
+        assert_eq!(l.tick(0), vec![Act::Evict(0)]);
+    }
+
+    #[test]
+    fn a_chunk_needed_this_frame_is_not_evicted_even_when_idle() {
+        let mut l = Ledger::new(2, 1_000);
+        l.begin_frame(7);
+        l.retain(0);
+        l.release(0, 0);
+        assert_eq!(l.tick(5_000), vec![Act::Evict(1)], "chunk 0 was needed this frame");
+        l.begin_frame(8);
+        assert_eq!(l.tick(5_000), vec![Act::Evict(0)], "the next frame may evict it");
+    }
+
+    #[test]
+    fn the_ledger_is_off_unless_the_run_asks_for_it() {
+        assert!(!ledger_wanted(None), "default off");
+        for off in ["0", "off", "OFF", "false", ""] {
+            assert!(!ledger_wanted(Some(off)), "{off:?} leaves it off");
+        }
+        for on in ["1", "on", "ON", " 1 "] {
+            assert!(ledger_wanted(Some(on)), "{on:?} turns it on");
+        }
     }
 }
