@@ -54,6 +54,13 @@ Honesty caveats: hitch counts contradict across orders for both knobs (150 vs 17
 RELEASE_HELD; 112 vs 136 then 101 vs 88 for VIEW_MIRROR) - they are noise, not evidence. fps medians
 moved both ways and stay inside the run-to-run spread.
 
+Measurement rule (2026-12-21, `shadder-pair-v2.ps1`): same-order repeats give a noise floor of
+~2.4%, so a pair is only graded on a `margin = 2 x noise` (~4.8%): HOLD unless both orders agree in
+sign and every per-draw delta clears the margin. Under that rule **both knobs above grade HOLD** -
+the VIEW_MIRROR default flip is kept because it is reversible (`LARP_OPT_VIEW_MIRROR=0`), not because
+the evidence is stronger than HOLD. The in-window draws drift (47-179% in the saved runs) must be
+fixed before any ~3% effect is trusted.
+
 ## Open blockers
 
 - **Aside heap pass** (`d0a257a`, `impl-aside-heap.md` §5): device work could run in the worker
