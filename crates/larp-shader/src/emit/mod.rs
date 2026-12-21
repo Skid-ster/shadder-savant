@@ -402,14 +402,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let _timing = timing::Translation::begin(timing::Stage::Parse);
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
+    timing::mark(timing::Stage::Decode);
     let mut native = translated_program(&c)?;
+    timing::mark(timing::Stage::Postfx);
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
     postfx::apply(&mut native);
+    timing::mark(timing::Stage::Ir);
     let p = crate::spill::build(&native)?;
+    timing::mark(timing::Stage::Sites);
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
@@ -417,6 +422,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
+        timing::mark(timing::Stage::Emit);
     }
     translate_built(&c, &native, &p)
 }
@@ -780,9 +786,13 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
+    timing::mark(timing::Stage::Structure);
     let st = structure::structure(p);
+    timing::mark(timing::Stage::Resource);
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    timing::mark(timing::Stage::Io);
     let io = io::raise(p, native)?;
+    timing::mark(timing::Stage::Emit);
     let st = st?;
     emit(c, native, p, &st, &io, &res)
 }
@@ -796,6 +806,7 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    timing::mark(timing::Stage::Emit);
     let _zone = larp_tracy::zone!("shader: emit");
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
@@ -1467,7 +1478,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
+    timing::mark(timing::Stage::Lower);
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    timing::mark(timing::Stage::Emit);
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1643,6 +1656,263 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     Ok(out)
 }
 
+/// Where a translation's time goes: an always-on accumulator of nanoseconds
+/// by stage, in static atomics, with no profiler behind it. Every
+/// [`translate_for_host`] attempt is one translation: its stages partition
+/// the time between its first stage and its end, so the stages add up to the
+/// translation's total, and each stage is recorded once however many
+/// segments it runs in (a retried form revisits the structure).
+///
+/// The cost is an `Instant::now` and an addition per stage boundary (about
+/// twenty per translation) - a microsecond against the tens of milliseconds a
+/// translation takes. [`stage_timing_line`] is the report; a run that wants
+/// only its own numbers calls [`reset`] first on a single thread.
+pub(crate) mod timing {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// A step of the translation the time between two boundaries is
+    /// attributed to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Stage {
+        /// `Container::parse` of the console container.
+        Parse = 0,
+        /// The RDNA2 decode of its program (`native_programs`).
+        Decode,
+        /// The PostFX edits of the console code (`postfx::apply`).
+        Postfx,
+        /// The IR build (`spill::build`).
+        Ir,
+        /// Ray-query sites substituted for structure walks.
+        Sites,
+        /// Structurisation (`structure::structure`).
+        Structure,
+        /// Descriptor tracking (`resource::track`).
+        Resource,
+        /// Signature raising (`io::raise`).
+        Io,
+        /// Emit beyond [`Stage::Lower`] and [`Stage::Bitcode`]: the forms, the
+        /// rules and hashes, signatures.
+        Emit,
+        /// Lowering to DXIL (`lower::lower`), the bitcode optimiser aside.
+        Lower,
+        /// The bitcode optimiser (`Module::optimise`), which lowering calls.
+        Bitcode,
+    }
+
+    impl Stage {
+        pub(crate) const COUNT: usize = 11;
+        pub(crate) const ALL: [Stage; Self::COUNT] = [
+            Stage::Parse,
+            Stage::Decode,
+            Stage::Postfx,
+            Stage::Ir,
+            Stage::Sites,
+            Stage::Structure,
+            Stage::Resource,
+            Stage::Io,
+            Stage::Emit,
+            Stage::Lower,
+            Stage::Bitcode,
+        ];
+
+        /// The stage's name in [`stage_timing_line`].
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Stage::Parse => "parse",
+                Stage::Decode => "decode",
+                Stage::Postfx => "postfx",
+                Stage::Ir => "ir",
+                Stage::Sites => "sites",
+                Stage::Structure => "structure",
+                Stage::Resource => "resource",
+                Stage::Io => "io",
+                Stage::Emit => "emit",
+                Stage::Lower => "lower",
+                Stage::Bitcode => "bitcode",
+            }
+        }
+    }
+
+    const N: usize = Stage::COUNT;
+
+    /// Nanoseconds per stage, over every translation of this process.
+    static NANOS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    /// Translations that spent time in each stage (a stage revisited in one
+    /// translation counts once).
+    static TRANSLATIONS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    /// The total of every translation, which the stages add up to.
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// The timeline of the translation running on this thread: what
+    /// [`mark`] advances.
+    struct Timeline {
+        start: Instant,
+        last: Instant,
+        stage: Stage,
+        seen: u32,
+        nanos: [u64; N],
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Timeline>> = const { RefCell::new(None) };
+        #[cfg(test)]
+        static LAST: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
+    }
+
+    /// A translation's timeline, open from [`Translation::begin`] to its drop
+    /// (so a translation that returns early still records its stages). One
+    /// opened while another is open on the thread (a translation inside a
+    /// translation) shares the outer timeline.
+    pub(crate) struct Translation {
+        owns: bool,
+    }
+
+    impl Translation {
+        /// Starts timing a translation whose first stage is `first`.
+        pub(crate) fn begin(first: Stage) -> Self {
+            let owns = CURRENT.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.is_some() {
+                    return false;
+                }
+                let now = Instant::now();
+                *c = Some(Timeline { start: now, last: now, stage: first, seen: 0, nanos: [0; N] });
+                true
+            });
+            Translation { owns }
+        }
+    }
+
+    impl Drop for Translation {
+        fn drop(&mut self) {
+            if !self.owns {
+                return;
+            }
+            let Some(mut t) = CURRENT.with(|c| c.borrow_mut().take()) else { return };
+            let now = Instant::now();
+            let ns = (now - t.last).as_nanos() as u64;
+            t.nanos[t.stage as usize] += ns;
+            t.seen |= 1 << t.stage as usize;
+            let total = (now - t.start).as_nanos() as u64;
+            // Every nanosecond of the translation is in exactly one stage.
+            debug_assert_eq!(t.nanos.iter().sum::<u64>(), total);
+            for (i, &ns) in t.nanos.iter().enumerate() {
+                if ns != 0 {
+                    NANOS[i].fetch_add(ns, Relaxed);
+                }
+            }
+            for (i, sum) in TRANSLATIONS.iter().enumerate() {
+                if t.seen >> i & 1 != 0 {
+                    sum.fetch_add(1, Relaxed);
+                }
+            }
+            TOTAL_NS.fetch_add(total, Relaxed);
+            #[cfg(test)]
+            LAST.with(|l| *l.borrow_mut() = Some(Snapshot { nanos: t.nanos, seen: t.seen, total }));
+        }
+    }
+
+    /// The time since the last boundary goes to the current stage, and
+    /// `stage` becomes the current one. Does nothing outside a translation.
+    pub(crate) fn mark(stage: Stage) {
+        CURRENT.with(|c| {
+            let mut c = c.borrow_mut();
+            let Some(t) = c.as_mut() else { return };
+            let now = Instant::now();
+            t.nanos[t.stage as usize] += (now - t.last).as_nanos() as u64;
+            t.seen |= 1 << t.stage as usize;
+            t.last = now;
+            t.stage = stage;
+        });
+    }
+
+    /// A scope that marks `stage` now and the stage it was in on drop: for
+    /// timing a call inside a longer stage (the bitcode optimiser in lowering).
+    pub(crate) fn scope(stage: Stage) -> Scope {
+        let prev = CURRENT.with(|c| c.borrow().as_ref().map(|t| t.stage));
+        mark(stage);
+        Scope { prev }
+    }
+
+    /// [`scope`]'s guard.
+    pub(crate) struct Scope {
+        prev: Option<Stage>,
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if let Some(prev) = self.prev {
+                mark(prev);
+            }
+        }
+    }
+
+    /// Per-stage (nanoseconds, translations), in [`Stage::ALL`]'s order.
+    pub(crate) fn stage_timings() -> [(u64, u64); N] {
+        std::array::from_fn(|i| (NANOS[i].load(Relaxed), TRANSLATIONS[i].load(Relaxed)))
+    }
+
+    /// The process's translations so far, by stage: the whole in one line
+    /// per stage, with its share and its mean per translation.
+    pub fn stage_timing_line() -> String {
+        let total = TOTAL_NS.load(Relaxed);
+        let mut out = format!("shader stages total {:.3}s", total as f64 / 1e9);
+        for (stage, (ns, n)) in Stage::ALL.into_iter().zip(stage_timings()) {
+            let share = if total == 0 { 0.0 } else { 100.0 * ns as f64 / total as f64 };
+            let mean = if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1e6 };
+            out += &format!(
+                "\n  {:<10} {:>9.3}s {:>5.1}%  {:>8.3} ms x {} translations",
+                stage.name(),
+                ns as f64 / 1e9,
+                share,
+                mean,
+                n
+            );
+        }
+        out
+    }
+
+    /// Zeroes the accumulator: a measured run starts from it on a single
+    /// thread (the atomics are the process's, not the thread's).
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        for a in &NANOS {
+            a.store(0, Relaxed);
+        }
+        for a in &TRANSLATIONS {
+            a.store(0, Relaxed);
+        }
+        TOTAL_NS.store(0, Relaxed);
+    }
+
+    /// One translation's record, for the tests that check the accumulator.
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Snapshot {
+        pub(crate) nanos: [u64; N],
+        pub(crate) seen: u32,
+        pub(crate) total: u64,
+    }
+
+    #[cfg(test)]
+    impl Snapshot {
+        /// The translations that recorded `stage` (0 or 1, of one translation).
+        pub(crate) fn count(&self, stage: Stage) -> u64 {
+            u64::from(self.seen >> stage as usize & 1)
+        }
+    }
+
+    /// The last translation on this thread, if any.
+    #[cfg(test)]
+    pub(crate) fn last_translation() -> Option<Snapshot> {
+        LAST.with(|l| *l.borrow())
+    }
+}
+
+pub use timing::stage_timing_line;
+
 #[cfg(test)]
 mod kills_go_on_tests {
     use super::{KillsGoOn, kills_go_on_default_for, kills_go_on_key_of, kills_go_on_takes, rdna2_device, read_kills_go_on};
@@ -1776,5 +2046,62 @@ mod kills_go_on_tests {
         for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(other), "{other:#06x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_timing_tests {
+    use super::timing::{self, Stage};
+
+    /// A stage is recorded once per translation however many segments it runs
+    /// in, and the stages' times add up to the translation's total: the
+    /// timeline attributes every nanosecond between the first stage and the
+    /// end to exactly one stage.
+    #[test]
+    fn records_each_stage_once_and_sums_to_the_total() {
+        {
+            let _t = timing::Translation::begin(Stage::Parse);
+            timing::mark(Stage::Decode);
+            timing::mark(Stage::Ir);
+            // Revisited (a retried form): still one record of the stage.
+            timing::mark(Stage::Decode);
+        }
+        let s = timing::last_translation().expect("a translation recorded");
+        assert_eq!(s.count(Stage::Parse), 1);
+        assert_eq!(s.count(Stage::Decode), 1);
+        assert_eq!(s.count(Stage::Ir), 1);
+        assert_eq!(s.count(Stage::Emit), 0);
+        assert_eq!(s.nanos.iter().sum::<u64>(), s.total);
+    }
+
+    /// A real translation (when a corpus is given) records every stage of the
+    /// pipeline and its stages add up to its total. `LARP_SHADER_CORPUS=<dir>`:
+    /// a directory of shader containers, translated game-free (see
+    /// `stage_timing_line` for the whole run's split).
+    #[test]
+    fn a_translation_records_every_stage() {
+        let Ok(dir) = std::env::var("LARP_SHADER_CORPUS") else { return };
+        // The atomics are the process's: a measured run is this test alone,
+        // single-threaded (`--test-threads=1`), and starts from zero.
+        timing::reset();
+        let mut first = true;
+        let mut translated = 0;
+        for entry in std::fs::read_dir(&dir).expect("the corpus directory") {
+            let path = entry.expect("a corpus entry").path();
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            if super::translate(&bytes).is_ok() {
+                translated += 1;
+                if first {
+                    first = false;
+                    let s = timing::last_translation().expect("a translation recorded");
+                    for stage in Stage::ALL {
+                        assert!(s.count(stage) >= 1, "{stage:?} not recorded");
+                    }
+                    assert_eq!(s.nanos.iter().sum::<u64>(), s.total);
+                }
+            }
+        }
+        assert!(translated > 0, "no container of {dir} translated");
+        println!("{}", timing::stage_timing_line());
     }
 }
