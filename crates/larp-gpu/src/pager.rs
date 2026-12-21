@@ -167,8 +167,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
+/// present, but on an adapter under 10 GiB hold it to a third of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// Where the launch asked for none, that third is the target itself.
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
 /// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
@@ -177,13 +178,21 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
     if asked != 0 {
+        // port-gellhorn fc1aaca: on a card under 10 GiB the third caps an
+        // asked-for budget too (issue 4: a 2500 MB ask used 6805 MB of a
+        // 6456 MB budget on an 8 GB RX 7600). The classification is by the
+        // adapter's physical memory, not the process budget: a large card
+        // under pressure is not a small card.
+        if physical != 0 && physical < (10 << 30) && third != 0 {
+            return asked.min(third);
+        }
         return asked;
     }
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
@@ -221,13 +230,19 @@ const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let launch = ASKED.load(Relaxed) & !0xFFFF;
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
-    let asked = auto_category_target(asked, process, physical, nvidia_wine);
+    let asked = auto_category_target(launch, process, physical, nvidia_wine);
+    let source = if launch == 0 {
+        "auto for this card's memory"
+    } else if asked == launch {
+        "--stream-budget"
+    } else {
+        "a third of this card's budget (--stream-budget capped)"
+    };
     if asked == 0 {
         return;
     }
@@ -1930,6 +1945,26 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 0, 0, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+    }
+
+    #[test]
+    fn auto_category_target_caps_an_asked_budget_on_a_small_card() {
+        const MIB: u64 = 1 << 20;
+        // port-gellhorn issue 4: the launcher's 3,200 MB ask on an 8 GB card is
+        // held to a third of the process budget (Windows 11 reports ~6,456 MB).
+        assert_eq!(
+            auto_category_target(3200 * MIB, 6456 * MIB, 8 << 30, false),
+            (6456 * MIB / 3) & !0xFFFF
+        );
+        assert_eq!(
+            auto_category_target(3200 * MIB, 7365 * MIB, 8 << 30, false),
+            (7365 * MIB / 3) & !0xFFFF
+        );
+        // An ask under the third stands, and any ask on a large card.
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(5000 * MIB, 8 << 30, 16 << 30, false), 5000 * MIB);
+        // An unknown budget keeps the ask.
+        assert_eq!(auto_category_target(3200 * MIB, 0, 8 << 30, false), 3200 * MIB);
     }
 
     #[test]
