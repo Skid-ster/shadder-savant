@@ -764,6 +764,33 @@ fn notify_done() {
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
+/// What of `frame`'s waiting is left, taken from `spent` (the frame the
+/// budget is held for, and what was waited of it): [`WAIT_BUDGET`] less what
+/// `frame` waited, or nothing once a newer frame has begun.
+///
+/// The newest frame owns the budget: a thread still recording an older frame
+/// gets nothing, and does not reset the newer frame's (a thread of frame 10
+/// waiting after frame 11 had begun put the budget back to frame 10, and the
+/// threads of frame 11 waited another half second each time it happened).
+fn budget_take(spent: &mut (u64, Duration), frame: u64) -> Duration {
+    match frame.cmp(&spent.0) {
+        std::cmp::Ordering::Greater => *spent = (frame, Duration::ZERO),
+        // An older frame has no wait of its own, and must leave the newer one's.
+        std::cmp::Ordering::Less => return Duration::ZERO,
+        std::cmp::Ordering::Equal => {}
+    }
+    let left = WAIT_BUDGET.saturating_sub(spent.1);
+    spent.1 += left;
+    left
+}
+
+/// Gives back what of `left` was not waited to `frame`'s budget.
+fn budget_give(spent: &mut (u64, Duration), frame: u64, left: Duration, waited: Duration) {
+    if spent.0 == frame {
+        spent.1 = spent.1.saturating_sub(left - waited);
+    }
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -808,21 +835,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    start(p, REQUESTED);
-    if p.shaders.iter().any(|shader| shader.cull) {
+    let waits_all = waits_for_all();
+    // Non-lasting quad mask variants seamlessly fall back to their base
+    // pipeline (`draw::State::quad_pipeline`) while workers finish building
+    // them (#1640), eliminating multi-second title-thread stalls.
+    let skip_quad = waits_all && p.base.is_some() && !p.lasting() && !quad_variant_waits();
+    if p.shaders.iter().any(|shader| shader.cull)
+        || (waits_all && !skip_quad && (!p.is_async_geometry() || wait_all_graphics()))
+    {
+        // The draw waits however long: it asks for the pipeline and takes it
+        // in one step ([`request_and_claim`]).
         wait_for(p, frame);
-    } else if waits_for_all() {
-        // Non-lasting quad mask variants seamlessly fall back to their base
-        // pipeline (`draw::State::quad_pipeline`) while workers finish building
-        // them (#1640), eliminating multi-second title-thread stalls.
-        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
-        }
     } else {
-        wait(p, frame);
-        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-            wait_lasting(p, frame);
+        start(p, REQUESTED);
+        if !waits_all {
+            wait(p, frame);
+            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                wait_lasting(p, frame);
+            }
         }
     }
     p.made.get()?.as_ref()
@@ -968,7 +998,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let made_here_flag = claim(p);
+    let made_here_flag = request_and_claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1201,6 +1231,27 @@ fn claim(p: &Pending) -> bool {
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
     true
+}
+
+/// Asks for `p` and takes it for the calling thread in one step
+/// ([`Queue::request_and_claim`]): whether it makes it. The thread that is
+/// about to wait for a pipeline makes it itself if no worker has it yet,
+/// rather than queueing it and racing a worker for it: a worker that won
+/// made the title wait for its compile on a background core (one wait of
+/// 3.8 s, `pso_wait_ms=3851.6`).
+fn request_and_claim(p: &Arc<Pending>) -> bool {
+    let _ = workers();
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let (claimed, counted) = queue.request_and_claim(p);
+    if counted {
+        PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+    if claimed {
+        for work in Work::wake_targets(REQUESTED) {
+            work.signal().notify_one();
+        }
+    }
+    claimed
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -1701,15 +1752,10 @@ fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((0, Duration::ZERO));
     let left = {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
-        spent.1 += left;
-        left
+        budget_take(&mut spent, frame)
     };
     if left.is_zero() {
         return;
@@ -1726,9 +1772,7 @@ fn wait(p: &Pending, frame: u64) {
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
-        }
+        budget_give(&mut spent, frame, left, waited);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
@@ -1840,6 +1884,23 @@ impl Queue {
             }
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Queues `p` as asked for and takes it for the caller: returns whether
+    /// the caller makes it, and whether that counted it in the queue (it was
+    /// not queued before).
+    fn request_and_claim(&mut self, p: &Arc<Pending>) -> (bool, bool) {
+        let prev = p.queue_state.load(Ordering::Relaxed);
+        // A worker has it: only its making ends the wait.
+        if prev == MAKING {
+            return (false, false);
+        }
+        let counted = self.push(p, REQUESTED) == Some(true);
+        // Under the same lock as the push: no worker pops it in between (one
+        // did, and the title thread waited 3.8 s for the compile of a worker
+        // on a background core).
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        (true, counted)
     }
 
     fn begin(&mut self, worker: usize, p: &Pending) {
@@ -3078,5 +3139,41 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn waiting_budget_belongs_to_the_newest_frame() {
+        let mut spent = (0, Duration::ZERO);
+        assert_eq!(budget_take(&mut spent, 10), WAIT_BUDGET);
+        // A newer frame begins and gets a budget of its own.
+        assert_eq!(budget_take(&mut spent, 11), WAIT_BUDGET);
+        // A thread still recording frame 10 gets nothing, and must not put
+        // the budget back to frame 10 (frame 11 would get another half second).
+        assert_eq!(budget_take(&mut spent, 10), Duration::ZERO);
+        assert_eq!(spent, (11, WAIT_BUDGET));
+        assert_eq!(budget_take(&mut spent, 11), Duration::ZERO);
+        // What a wait of frame 11 did not use goes back to frame 11 alone.
+        budget_give(&mut spent, 11, WAIT_BUDGET, Duration::from_millis(100));
+        assert_eq!(budget_take(&mut spent, 11), Duration::from_millis(400));
+        budget_give(&mut spent, 10, Duration::from_millis(500), Duration::ZERO);
+        assert_eq!(spent, (11, WAIT_BUDGET));
+    }
+
+    #[test]
+    fn waiting_draw_takes_its_pipeline_before_a_worker_can() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        // Not queued yet: it is queued and taken in one step, counted once.
+        assert_eq!(queue.request_and_claim(&p), (true, true));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        // No worker can take it now.
+        assert!(queue.pop(0).is_none());
+        // Asked again: only the worker making it can end the wait.
+        assert_eq!(queue.request_and_claim(&p), (false, false));
+        // Already queued: taken without counting it a second time.
+        let q = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&q, QUEUED), Some(true));
+        assert_eq!(queue.request_and_claim(&q), (true, false));
+        assert_eq!(q.queue_state.load(Ordering::Relaxed), MAKING);
     }
 }
