@@ -225,7 +225,7 @@ pub(crate) struct Host {
     submitted: Mutex<[u64; 2]>,
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
-    signalled: [std::sync::atomic::AtomicU64; 2],
+    signalled: sendprep::SubmittedFences,
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
@@ -2250,7 +2250,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
-            signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            signalled: sendprep::SubmittedFences::new(),
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
@@ -9774,7 +9774,7 @@ impl Host {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 self.order(
                     crate::queues::GRAPHICS,
-                    self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+                    self.signalled.load(crate::queues::COMPUTE),
                     crate::queues::WHY_SEND,
                 );
                 crate::residency::execute(graphics, &lists);
@@ -10319,7 +10319,7 @@ impl Host {
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
-        self.signalled[queue].store(value, Ordering::Release);
+        self.signalled.publish_max(queue, value);
         Ok(value)
     }
 
@@ -10346,7 +10346,7 @@ impl Host {
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
             // SAFETY: a plain query.
             let done = unsafe { self.fences[other].GetCompletedValue() };
-            crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+            crate::queues::sent(queue, self.signalled.load(other) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
@@ -10398,7 +10398,7 @@ impl Host {
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
-        let latest = self.signalled[of].load(Ordering::Acquire);
+        let latest = self.signalled.load(of);
         if latest <= floor {
             return false;
         }
@@ -10413,7 +10413,7 @@ impl Host {
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
-        let latest = self.signalled[of].load(Ordering::Acquire);
+        let latest = self.signalled.load(of);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
@@ -10607,7 +10607,7 @@ impl Host {
             }
         };
         if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+            raise(self.signalled.load(GRAPHICS), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
@@ -10636,7 +10636,7 @@ impl Host {
             }
         };
         if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+            raise(self.signalled.load(GRAPHICS), crate::queues::WHY_SETUP);
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         self.order(COMPUTE, need.0, need.1);

@@ -20,6 +20,47 @@ use std::time::Instant;
 
 use crate::object::This;
 
+/// `T` alone on a 64-byte line, so two atomics written by different threads
+/// never share one.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+/// One fence value per host queue, each on its own cache line: the values last
+/// signalled on the queues' fences, readable without the submission lock
+/// (`Host::signal` publishes, readers load with `Acquire`).
+///
+/// A publisher never lowers a value (`fetch_max`), so a reader that does not
+/// hold the submission lock can only see an older value, never one the queue's
+/// fence has not reached: a stale read delays, it cannot release work early.
+pub(crate) struct SubmittedFences {
+    queues: [CachePadded<AtomicU64>; 2],
+}
+
+impl SubmittedFences {
+    pub(crate) const fn new() -> Self {
+        Self { queues: [const { CachePadded(AtomicU64::new(0)) }; 2] }
+    }
+
+    /// The last value published for `queue`, or 0.
+    #[inline(always)]
+    pub(crate) fn load(&self, queue: usize) -> u64 {
+        self.queues[queue].0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publishes `value` for `queue` if it is above what is published, and
+    /// returns the highest value published before it.
+    #[inline(always)]
+    pub(crate) fn publish_max(&self, queue: usize, value: u64) -> u64 {
+        self.queues[queue].0.fetch_max(value, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+impl Default for SubmittedFences {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
@@ -751,6 +792,78 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn submitted_fences_never_go_backwards() {
+        let fences = SubmittedFences::new();
+        assert_eq!(fences.load(0), 0);
+        assert_eq!(fences.publish_max(0, 5), 0);
+        assert_eq!(fences.publish_max(0, 3), 5, "a lower value is not published");
+        assert_eq!(fences.publish_max(0, 9), 5);
+        assert_eq!(fences.load(0), 9);
+        assert_eq!(fences.load(1), 0, "queues are independent");
+    }
+
+    #[test]
+    fn submitted_fences_of_the_two_queues_are_on_different_lines() {
+        let fences = SubmittedFences::new();
+        let line = |q: usize| &fences.queues[q] as *const CachePadded<AtomicU64> as usize;
+        assert!(line(1) - line(0) >= 64, "queue {} and queue {} share a cache line", 0, 1);
+    }
+
+    /// Every fence published by the writers is seen in order and none is lost:
+    /// readers see a strictly rising subsequence that can never pass the final
+    /// value, and the last read equals the highest published.
+    #[test]
+    fn concurrent_submits_and_reads_see_every_fence_in_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        const WRITERS: usize = 4;
+        const EACH: u64 = 2_000;
+        let fences = Arc::new(SubmittedFences::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let fences = Arc::clone(&fences);
+            let done = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let (mut last, mut seen) = (0, 0);
+                while !done.load(Ordering::Acquire) {
+                    let now = fences.load(0);
+                    assert!(now >= last, "a reader went backwards: {now} after {last}");
+                    assert!(now <= WRITERS as u64 * EACH, "a reader passed the last publish: {now}");
+                    if now > last {
+                        seen += 1;
+                        last = now;
+                    }
+                }
+                let final_value = fences.load(0);
+                assert!(final_value >= last);
+                seen
+            }));
+        }
+        let mut writers = Vec::new();
+        for w in 0..WRITERS {
+            let fences = Arc::clone(&fences);
+            writers.push(std::thread::spawn(move || {
+                for i in 1..=EACH {
+                    // Interleave the writers' values so the maximum comes from
+                    // any of them, not only the last thread to run.
+                    fences.publish_max(0, (i - 1) * WRITERS as u64 + w as u64 + 1);
+                }
+            }));
+        }
+        for writer in writers {
+            writer.join().expect("a writer finished");
+        }
+        done.store(true, Ordering::Release);
+        let final_value = fences.load(0);
+        assert_eq!(final_value, WRITERS as u64 * EACH);
+        for reader in readers {
+            assert!(reader.join().expect("a reader finished") > 0, "a reader saw no fence at all");
+        }
     }
 }
 
