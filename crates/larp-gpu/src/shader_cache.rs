@@ -10,27 +10,123 @@
 //! keys of the programs they change ([`postfx_key`]). Entries go through
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
+//! With `LARP_SHADER_CACHE_PACK=1` they live in one packed file instead
+//! (`larp_pipeline::PackCache`), which still reads the one-per-entry
+//! directory; off, the directory cache serves as before.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter, PackCache};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
+static CACHE: OnceLock<Store> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps translated shaders in `dir` from now on.
+/// Counts, on this thread, the container key work done: each look-up of the screen effects
+/// ([`postfx_strips`]) and each rules digest ([`rules`]). Tests only, to prove a `Shader`
+/// does each once.
+#[cfg(test)]
+thread_local! {
+    static POSTFX_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RULE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_looks() {
+    POSTFX_LOOKS.with(|c| c.set(0));
+    RULE_LOOKS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn looks() -> (usize, usize) {
+    (POSTFX_LOOKS.with(std::cell::Cell::get), RULE_LOOKS.with(std::cell::Cell::get))
+}
+
+/// The switch that keeps the cache's entries in one packed file
+/// ([`PackCache`]) instead of one file per entry: `LARP_SHADER_CACHE_PACK=1`.
+/// Off unless asked: the directory cache is what every earlier run wrote, and
+/// the packed store has no in-game A/B yet.
+const PACK_SWITCH: &str = "LARP_SHADER_CACHE_PACK";
+
+fn pack_enabled() -> bool {
+    pack_from_env(std::env::var_os(PACK_SWITCH).as_deref())
+}
+
+/// Whether `value` asks for the packed store: only `1` does, so an unset,
+/// empty or misspelled value keeps the directory cache.
+fn pack_from_env(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Where translated shaders are kept: one file per entry ([`Cache`]), or one
+/// packed file ([`PackCache`]) that still reads the directory's entries.
+enum Store {
+    Files(Cache),
+    Pack(PackCache),
+}
+
+impl Store {
+    /// Opens the cache at `dir`. Packed, entries live in `dir/shaders.pack`
+    /// and the directory is a read-only fallback (nothing writes to it).
+    fn open(dir: &Path, pack: bool) -> anyhow::Result<Store> {
+        if pack {
+            Ok(Store::Pack(PackCache::open_with_legacy(
+                dir.join("shaders.pack"),
+                dir.to_path_buf(),
+            )?))
+        } else {
+            Ok(Store::Files(Cache::open(dir)?))
+        }
+    }
+
+    /// The entry's bytes for `input`, converting and storing them on a miss;
+    /// `None` when a stored entry cannot be read back.
+    fn get_or_convert(
+        &self,
+        converter: &dyn Converter,
+        input: &[u8],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        match self {
+            Store::Files(cache) => {
+                let path = cache.get_or_convert(converter, input)?;
+                let _zone = larp_tracy::zone!("shader cache: read");
+                Ok(std::fs::read(&path).ok())
+            }
+            Store::Pack(pack) => pack.get_or_convert(converter, input).map(Some),
+        }
+    }
+
+    /// Drops the entry for `input` that did not read back, so the next ask
+    /// translates it again.
+    fn forget(&self, converter: &dyn Converter, input: &[u8]) {
+        let key = CacheKey::new(converter, input);
+        match self {
+            Store::Files(cache) => {
+                let _ = std::fs::remove_file(cache.path_for(&key));
+            }
+            // Records are append-only: the index forgets it and the next put
+            // appends a fresh one; compaction reclaims the old.
+            Store::Pack(pack) => {
+                pack.remove(key.as_bytes());
+            }
+        }
+    }
+}
+
+/// Keeps translated shaders in `dir` from now on: in one packed file when
+/// `LARP_SHADER_CACHE_PACK=1`, else one file per entry.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Store::open(&dir, pack_enabled()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
@@ -245,38 +341,51 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_with(container, postfx_strips(container), rules(container))
+}
+
+/// [`host_shader`] with the container's key work already done: the screen
+/// effects left out of it ([`postfx_strips`]) and its rules digest ([`rules`]),
+/// as a `Shader` keeps them.
+pub(crate) fn host_shader_with(container: &[u8], strips: Strips, rules: [u8; 32]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", translate, strips, rules)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+/// is one: an entry of its own, beside the program's translation, with the
+/// container's key work already done ([`host_shader_with`]).
+pub(crate) fn host_shader_quad_masked_with(
+    container: &[u8],
+    strips: Strips,
+    rules: [u8; 32],
+) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", translate, strips, rules)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    strips: Strips,
+    rules: [u8; 32],
 ) -> Result<HostShader, String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
     // translation itself, so every way to it (a cache miss, the retry of an entry that does
     // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
     // of earlier runs' pipelines, a title thread) translates with them; and part of the key
     // of this program's entry alone ([`postfx_key`]).
-    let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = match CACHE.get() {
-        Some(cache) => cached(
-            cache,
+        Some(store) => cached(
+            store,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
+            &postfx_key(rules, strips),
             container,
             translate,
         ),
@@ -381,11 +490,21 @@ pub(crate) fn postfx_asked() -> Strips {
 /// `container` (`larp_shader::emit::postfx_strips_for`: only a program of exactly the shape
 /// looked for); none when none is asked, without a look at the container.
 pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    #[cfg(test)]
+    POSTFX_LOOKS.with(|c| c.set(c.get() + 1));
     let asked = postfx_asked();
     if !asked.any() {
         return Strips::default();
     }
     larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The rules by hash that apply to `container`, as one digest
+/// (`larp_shader::emit::rules_for`), counted in tests.
+pub(crate) fn rules(container: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    RULE_LOOKS.with(|c| c.set(c.get() + 1));
+    larp_shader::emit::rules_for(container)
 }
 
 /// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
@@ -462,7 +581,7 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
 fn cached(
-    cache: &Cache,
+    store: &Store,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
@@ -479,13 +598,10 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
+        let read = store
             .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
+            .map_err(|e| format!("{e:#}"))?
+            .and_then(|b| decode(&b));
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
@@ -493,11 +609,11 @@ fn cached(
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            tracing::trace!(entry = id, "shader cache: {what}");
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        tracing::debug!(entry = id, "shader cache: entry unreadable, translated again");
+        store.forget(&converter, &input);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
@@ -720,6 +836,200 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+
+    use larp_pipeline::{HEADER_LEN, RECORD_HEADER_LEN};
+
+    /// A fresh directory outside the source tree, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "larp-shader-cache-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Reverses its input, counting the runs.
+    struct Reverse(AtomicUsize);
+
+    impl Reverse {
+        fn new() -> Self {
+            Reverse(AtomicUsize::new(0))
+        }
+
+        fn runs(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Converter for Reverse {
+        fn id(&self) -> &'static str {
+            "reverse"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(input.iter().rev().copied().collect())
+        }
+    }
+
+    /// Where the one-per-key cache puts `input`'s entry under `root`.
+    fn legacy_path(root: &Path, converter: &dyn Converter, input: &[u8]) -> PathBuf {
+        let hex = CacheKey::new(converter, input).to_hex();
+        root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Writes an entry the way the one-per-key cache does.
+    fn write_legacy(root: &Path, converter: &dyn Converter, input: &[u8], payload: &[u8]) {
+        let path = legacy_path(root, converter, input);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, payload).unwrap();
+    }
+
+    /// Flips a byte of the first record's payload, so its CRC no longer matches.
+    fn corrupt_first_record(pack: &Path) {
+        let mut bytes = std::fs::read(pack).unwrap();
+        let payload_at = (HEADER_LEN + RECORD_HEADER_LEN as u64) as usize;
+        bytes[payload_at] ^= 0xff;
+        std::fs::write(pack, &bytes).unwrap();
+    }
+
+    #[test]
+    fn the_pack_switch_is_off_unless_asked() {
+        assert!(!pack_from_env(None));
+        for off in ["", "0", "off", "false", "yes"] {
+            assert!(!pack_from_env(Some(OsStr::new(off))), "{off:?} must stay off");
+        }
+        assert!(pack_from_env(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn the_store_keeps_one_file_per_entry_by_default() {
+        let scratch = Scratch::new("files");
+        let store = Store::open(&scratch.0, false).unwrap();
+        assert!(matches!(store, Store::Files(_)));
+        let reverse = Reverse::new();
+
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        assert!(legacy_path(&scratch.0, &reverse, b"abc").is_file());
+        assert!(!scratch.0.join("shaders.pack").exists());
+    }
+
+    #[test]
+    fn the_store_keeps_entries_in_the_pack_when_asked() {
+        let scratch = Scratch::new("pack");
+        let store = Store::open(&scratch.0, true).unwrap();
+        assert!(matches!(store, Store::Pack(_)));
+        let reverse = Reverse::new();
+
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        assert!(
+            scratch.0.join("shaders.pack").is_file(),
+            "the live entry is in the packed file"
+        );
+        assert_eq!(reverse.runs(), 1);
+        // The second ask is served from the pack, not translated again.
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        assert_eq!(reverse.runs(), 1);
+
+        // An entry the one-per-key cache wrote earlier is still readable.
+        write_legacy(&scratch.0, &reverse, b"old", b"legacy");
+        assert_eq!(
+            store.get_or_convert(&reverse, b"old").unwrap().unwrap(),
+            b"legacy"
+        );
+        assert_eq!(reverse.runs(), 1, "the legacy file is a hit, not a miss");
+    }
+
+    #[test]
+    fn a_corrupt_pack_record_is_a_miss_and_the_legacy_entry_still_serves() {
+        let scratch = Scratch::new("corrupt");
+        let store = Store::open(&scratch.0, true).unwrap();
+        let reverse = Reverse::new();
+
+        // The pack has a record for this input...
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        // ...and the old directory has one too, with different bytes.
+        write_legacy(&scratch.0, &reverse, b"abc", b"legacy");
+        corrupt_first_record(&scratch.0.join("shaders.pack"));
+
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"legacy",
+            "a bad CRC is a miss, and the legacy entry answers it"
+        );
+        assert_eq!(reverse.runs(), 1, "nothing is translated again");
+        // The bad record is not tried again by this handle either.
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"legacy"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_pack_record_without_a_legacy_entry_is_translated_again() {
+        let scratch = Scratch::new("corrupt-again");
+        let store = Store::open(&scratch.0, true).unwrap();
+        let reverse = Reverse::new();
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        corrupt_first_record(&scratch.0.join("shaders.pack"));
+
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        assert_eq!(reverse.runs(), 2, "the miss is translated again");
+        // And the fresh record serves the next ask.
+        assert_eq!(
+            store.get_or_convert(&reverse, b"abc").unwrap().unwrap(),
+            b"cba"
+        );
+        assert_eq!(reverse.runs(), 2);
+    }
+
+    #[test]
+    fn a_forgotten_pack_entry_is_a_miss_and_can_be_stored_again() {
+        let scratch = Scratch::new("forget");
+        let store = Store::open(&scratch.0, true).unwrap();
+        let reverse = Reverse::new();
+        store.get_or_convert(&reverse, b"abc").unwrap();
+        store.forget(&reverse, b"abc");
+        assert_eq!(reverse.runs(), 1);
+        store.get_or_convert(&reverse, b"abc").unwrap();
+        assert_eq!(reverse.runs(), 2);
+    }
 
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {

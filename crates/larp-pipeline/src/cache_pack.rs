@@ -259,6 +259,14 @@ impl PackCache {
         Ok(true)
     }
 
+    /// Forgets `key` in the index, returning whether it was there: the next
+    /// ask is a miss, and a later `put` appends a fresh record (`compact`
+    /// reclaims the old one). Records are immutable, so no lock is needed:
+    /// the worst a race with another writer can do is leave a duplicate.
+    pub fn remove(&self, key: &[u8; 32]) -> bool {
+        self.index.write().unwrap().remove(key).is_some()
+    }
+
     /// Scans records appended since the index was built and drops a torn tail.
     /// Held locked.
     fn refresh(&self) -> Result<()> {
@@ -793,6 +801,30 @@ mod tests {
         assert_eq!(probe(), 3, "another process must not take a held lock");
         drop(held);
         assert_eq!(probe(), 0, "the lock is free after release");
+    }
+
+    #[test]
+    fn a_removed_key_is_a_miss_and_is_appended_again() {
+        let scratch = Scratch::new("remove");
+        let path = scratch.0.join("pack");
+        let pack = PackCache::open(&path).unwrap();
+        pack.put(&[3; 32], b"bad").unwrap();
+
+        assert!(pack.remove(&[3; 32]));
+        assert_eq!(pack.get(&[3; 32]).unwrap(), None, "a removed key is a miss");
+        assert!(!pack.remove(&[3; 32]), "removing it again does nothing");
+
+        pack.put(&[3; 32], b"good").unwrap();
+        assert_eq!(pack.get(&[3; 32]).unwrap().as_deref(), Some(&b"good"[..]));
+        // The old record stays in the file until compaction, which drops it.
+        let mut pack = pack;
+        pack.compact().unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            HEADER_LEN + RECORD_HEADER_LEN as u64 + 4
+        );
+        let reopened = PackCache::open(&path).unwrap();
+        assert_eq!(reopened.get(&[3; 32]).unwrap().as_deref(), Some(&b"good"[..]));
     }
 
     #[test]
