@@ -815,35 +815,49 @@ mod tests {
     /// Every fence published by the writers is seen in order and none is lost:
     /// readers see a strictly rising subsequence that can never pass the final
     /// value, and the last read equals the highest published.
+    ///
+    /// A reader is not required to have watched the values go by: it may be
+    /// descheduled until after the writers finish, and then its first load is
+    /// the final value. What the fence owes it is that it never goes backwards,
+    /// never passes the last publish, and ends on it - which is asserted here
+    /// after the writers are joined, not assumed from the scheduler.
     #[test]
     fn concurrent_submits_and_reads_see_every_fence_in_order() {
         use std::sync::Arc;
+        use std::sync::Barrier;
         use std::sync::atomic::Ordering;
 
         const WRITERS: usize = 4;
         const EACH: u64 = 2_000;
+        const READERS: usize = 3;
+        let total = WRITERS as u64 * EACH;
         let fences = Arc::new(SubmittedFences::new());
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Readers are spinning before any writer publishes, so a reader that
+        // overlaps little with the writers is the scheduler's doing.
+        let start = Arc::new(Barrier::new(READERS + 1));
         let mut readers = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..READERS {
             let fences = Arc::clone(&fences);
             let done = Arc::clone(&done);
+            let start = Arc::clone(&start);
             readers.push(std::thread::spawn(move || {
-                let (mut last, mut seen) = (0, 0);
+                let mut last = 0;
+                start.wait();
                 while !done.load(Ordering::Acquire) {
                     let now = fences.load(0);
                     assert!(now >= last, "a reader went backwards: {now} after {last}");
-                    assert!(now <= WRITERS as u64 * EACH, "a reader passed the last publish: {now}");
+                    assert!(now <= total, "a reader passed the last publish: {now}");
                     if now > last {
-                        seen += 1;
                         last = now;
                     }
                 }
                 let final_value = fences.load(0);
                 assert!(final_value >= last);
-                seen
+                final_value
             }));
         }
+        start.wait();
         let mut writers = Vec::new();
         for w in 0..WRITERS {
             let fences = Arc::clone(&fences);
@@ -860,9 +874,10 @@ mod tests {
         }
         done.store(true, Ordering::Release);
         let final_value = fences.load(0);
-        assert_eq!(final_value, WRITERS as u64 * EACH);
+        assert_eq!(final_value, total);
         for reader in readers {
-            assert!(reader.join().expect("a reader finished") > 0, "a reader saw no fence at all");
+            let seen = reader.join().expect("a reader finished");
+            assert_eq!(seen, total, "a reader did not end on the last publish");
         }
     }
 }
