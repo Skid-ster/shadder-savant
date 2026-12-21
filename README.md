@@ -1,6 +1,56 @@
 # SHADDER v10.0 — Next-Gen PC Runtime & Launcher
 
-> **This fork: Shadder Savant.** Tuned and patched for one machine - see [SAVANT.md](SAVANT.md) for the exact hardware, measured results, honest struggles and the patch branches. Everything upstream below is unchanged.
+> **This fork: Shadder Savant.** Tuned, patched and measured for one machine. The upstream feature list below is unchanged; everything fork-specific lives here and in [SAVANT.md](SAVANT.md).
+
+## Shadder Savant - what this fork is
+
+A documented, measured fork of SHADDER: every change is backed by an adjacent A/B pair or a test,
+and everything that did not win is written down as a rejection.
+
+### Exact hardware
+
+| part | detail |
+|---|---|
+| CPU | Intel Core i5-13400 (6 P-cores + 4 E-cores, 16 threads). No SSE4a - `EXTRQ`/`INSERTQ` are AMD-only and trap on this chip. |
+| GPU | NVIDIA RTX 5060 Ti, **8 GB** (8,151 MiB) |
+| RAM | 16 GB single-channel |
+| OS | Windows 11 |
+
+The frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`,
+`larp-gpu/src/host.rs`), with `gpu_wait` at 0 in most windows.
+
+### Patches in this fork
+
+| branch | commit | what |
+|---|---|---|
+| `feat/insertq-thunk` | `e356e95` | native SSE2 thunk for `INSERTQ`/`EXTRQ` faults instead of one exception-handler round trip per instruction; CAS-guarded with an emulation fallback |
+| `feat/stream-budget-cap` | `4ea6352` | cap an *asked* stream budget at a third of a small card's budget (port of port-gellhorn `fc1aaca`) |
+| `feat/stream-budget-cap` | `41a14c3` | reuse per-submission scratch allocations (`Batch`, `PreludeSends`, `mips_send`) through bounded thread-local slots |
+| `feat/stream-budget-cap` | `b25f106` | conformance runner: synthetic RDNA2 program -> DXIL -> per-dword compare against CPU references on WARP and the card |
+| `perf/translator-locks` | `7d04611` | keep driver work off translating threads (base of the above) |
+
+All Rust suites are green (`larp-gpu`: 568 passed / 19 ignored; `larp-loader`: 35 passed).
+
+### Measured notes (the short version)
+
+- **Ray reconstruction must stay off here**: RR on renders the world pure white; RR off renders correctly. Isolated by changing one setting.
+- The famous **28.15 fps reference is dead** - the exact settings re-measured at 26.45 median. Run-to-run spread is +/-3-4 fps and dominates small knobs.
+- `LARP_DEFER_LISTS=0` and 12 in-world workers each lower *median* prep by ~25% in both run orders, but fps medians did not improve and the hitch tail got heavier - not adopted as a default.
+- Per-draw prep (us/draw) is the honest comparator across runs: ~3.0-4.6 us/draw depending on config and machine state.
+
+### Known issues and struggles
+
+- A first-run setup wizard can reappear after title crashes; injected input is unreliable under automation, so finishing it interactively is the reliable path.
+- The Agility SDK (`D3D12\D3D12Core.dll`) and the DLSS DLLs once vanished from the install (cause unknown, Defender ruled out); both were restored from a working Larp install.
+- SHADDER and VODKA dstorage stores are mutually destructive - never share cache dirs.
+- 16 GB RAM caps pipeline maker threads at 4 (`memory_cap`).
+
+### The Savant loop
+
+A scheduled 40-minute loop drives audits, patches, tests and documentation overnight; its queue and
+log live outside the repo in the OpenCode temp directory (`state/savant-queue.md`,
+`state/savant-log.md`), with the measurement ledger at `state/shadder-ledger.md`.
+
 
 **SHADDER v10.0** is a high-performance Windows PC runtime and modern glassmorphic launcher engineered for crisp **>= 720p / 800p internal rendering**, full **DLSS, Intel XeSS 3.0 & AMD FSR 3.1.6** upscaling with **2x / 3x / 4x Multi-Frame Generation** (including RTX 20 & 30 series GPUs), disciplined **6 GB & 8 GB VRAM streaming**, and **Ultimate Edition + Trainer Mod Menu** support out of the box.
 
