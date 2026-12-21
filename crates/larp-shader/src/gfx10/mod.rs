@@ -367,11 +367,13 @@ fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
         Encoding::Vop2 => (&VOP2_LUT, opcode),
         Encoding::Vop1 => (&VOP1_LUT, opcode),
         Encoding::Vopc => (&VOPC_LUT, opcode),
-        // VOP3 also encodes the VOPC, VOP2 and VOP1 opcodes at fixed bases.
+        // VOP3 also encodes the VOPC, VOP2, VOP1 and VINTERP opcodes at fixed
+        // bases.
         Encoding::Vop3 => match opcode {
             0x000..0x100 => (&VOPC_LUT, opcode),
             0x100..0x140 => (&VOP2_LUT, opcode - 0x100),
             0x180..0x200 => (&VOP1_LUT, opcode - 0x180),
+            0x200..0x203 => (&VINTRP_LUT, opcode - 0x200),
             _ => (&VOP3_LUT, opcode),
         },
         Encoding::Vop3p => (&VOP3P_LUT, opcode),
@@ -423,6 +425,40 @@ mod tests {
     }
 
     #[test]
+    fn vop3_encoded_vinterp_reads_the_vintrp_operands() {
+        // v_interp_mov_f32_e64 v5, p20, attr0.x
+        // encoding: [0x05,0x00,0x02,0xd6,0x00,0x02,0x00,0x02]
+        let code = [0xd602_0005u32, 0x0000_0200, 0xBF81_0000]
+            .map(u32::to_le_bytes)
+            .concat();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(decoded[0].name(), Some("v_interp_mov_f32"));
+        assert_eq!(
+            decoded[0].fields(false),
+            Fields::Vintrp {
+                dst: Operand::Vector { reg: 5, dwords: 1 },
+                src: Operand::Const(1),
+                attr: Operand::Attr { index: 0, chan: 0, high: false },
+            }
+        );
+        // v_interp_p1_f32_e64 v5, v2, attr0.w
+        // encoding: [0x05,0x00,0x00,0xd6,0xc0,0x04,0x02,0x02]
+        let code = [0xd600_0005u32, 0x0002_04c0, 0xBF81_0000]
+            .map(u32::to_le_bytes)
+            .concat();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(decoded[0].name(), Some("v_interp_p1_f32"));
+        assert_eq!(
+            decoded[0].fields(false),
+            Fields::Vintrp {
+                dst: Operand::Vector { reg: 5, dwords: 1 },
+                src: Operand::Vector { reg: 2, dwords: 1 },
+                attr: Operand::Attr { index: 0, chan: 3, high: false },
+            }
+        );
+    }
+
+    #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {
         use opcodes as t;
         let check = |enc: Encoding, table: &[(u16, &'static str)], max_op: u16| {
@@ -452,12 +488,14 @@ mod tests {
         check(Encoding::Flat, t::FLAT, 0x68);
         check(Encoding::Global, t::GLOBAL, 0x68);
         check(Encoding::Scratch, t::SCRATCH, 0x28);
-        // VOP3 aliases VOPC/VOP2/VOP1 at fixed bases plus its own range up to 0x380.
+        // VOP3 aliases VOPC/VOP2/VOP1/VINTERP at fixed bases plus its own range
+        // up to 0x380.
         for op in 0..=0x390u16 {
             let (tbl, adj) = match op {
                 0x000..0x100 => (t::VOPC, op),
                 0x100..0x140 => (t::VOP2, op - 0x100),
                 0x180..0x200 => (t::VOP1, op - 0x180),
+                0x200..0x203 => (t::VINTRP, op - 0x200),
                 _ => (t::VOP3, op),
             };
             let expected = tbl.binary_search_by_key(&adj, |&(o, _)| o).ok().map(|i| tbl[i].1);

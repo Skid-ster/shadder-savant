@@ -157,6 +157,7 @@ fn llvm_gfx10_corpus_decodes_and_is_named() {
         println!("  {s}");
     }
     assert_eq!(decode_errors, 0, "the decoder must accept every valid GFX10 encoding");
+    assert_eq!(unnamed, 0, "every corpus encoding must be named");
 }
 
 /// MIMG of `op`, two dwords (no NSA extras), then `s_endpgm`.
@@ -236,6 +237,14 @@ fn opcode_tables_match_the_amd_isa() {
     assert_eq!(first_name(&vop3(0x140)), Some("v_fma_legacy_f32"));
     // The VOP3 encoding of a VOP2 op resolves through the VOP2 table.
     assert_eq!(first_name(&vop3(0x106)), Some("v_fmac_legacy_f32"));
+    // VINTERP is VOP3 opcodes 0x200-0x202 (AMD ISA), named by the VINTRP table.
+    for (op, want) in [
+        (0x200, "v_interp_p1_f32"),
+        (0x201, "v_interp_p2_f32"),
+        (0x202, "v_interp_mov_f32"),
+    ] {
+        assert_eq!(first_name(&vop3(op)), Some(want), "VINTERP VOP3 {op:#05x}");
+    }
 }
 
 /// Address dwords of the g16 sample forms, counted from LLVM's operand text:

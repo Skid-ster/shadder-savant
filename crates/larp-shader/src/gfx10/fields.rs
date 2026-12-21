@@ -250,6 +250,25 @@ impl Instruction {
                     cache: cache(bit(w0, 16), false, bit(w0, 14)),
                 }
             }
+            // VINTERP's VOP3 encoding (AMD ISA VOP3 0x200-0x202): VDST in
+            // w0[7:0], ATTR in w1[8:0], and the i/j VGPR (or the parameter of
+            // `v_interp_mov_f32`) in w1[17:9].
+            Encoding::Vop3 if matches!(self.opcode, 0x200..=0x202) => {
+                let vsrc = (w1 >> 9) & 0x1FF;
+                Fields::Vintrp {
+                    dst: vector(w0 & 0xFF, 1),
+                    src: if name == "v_interp_mov_f32" {
+                        Operand::Const(vsrc as u8)
+                    } else {
+                        vector(vsrc, 1)
+                    },
+                    attr: Operand::Attr {
+                        index: (w1 & 0x3F) as u8,
+                        chan: (w1 >> 6 & 3) as u8,
+                        high: w1 >> 8 & 1 == 1,
+                    },
+                }
+            }
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 Fields::Valu(self.valu(name, if wave64 { 2 } else { 1 }))
             }

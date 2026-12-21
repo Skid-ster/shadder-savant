@@ -23,7 +23,8 @@
 // IN THE SOFTWARE.
 //
 // Each table is sorted by opcode. VOP3 holds only VOP3-only opcodes; VOP3
-// encodings of VOPC/VOP2/VOP1 ops (0x000-0x13f, 0x180-0x1ff) use those tables.
+// encodings of VOPC/VOP2/VOP1/VINTERP ops (0x000-0x13f, 0x180-0x1ff,
+// 0x200-0x202) use those tables.
 
 pub(super) const SOP2: &[(u16, &str)] = &[
     (0x000, "s_add_u32"),
