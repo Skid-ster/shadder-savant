@@ -4504,6 +4504,98 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     }
 }
 
+thread_local! {
+    /// A submission's [`Batch`], kept between submissions on this thread so
+    /// its vectors and map keep their capacity.
+    static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
+    /// A submission's [`PreludeSends`], likewise.
+    static SUBMIT_PRELUDE_SENDS: std::cell::RefCell<PreludeSends> = std::cell::RefCell::new(PreludeSends::default());
+}
+
+/// Takes this thread's [`Batch`] for a submission: empty, with the last one's
+/// capacity.
+fn take_batch() -> Batch {
+    SUBMIT_BATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// Returns it after the submission: entries cleared, capacity kept.
+fn give_batch(mut batch: Batch) {
+    batch.reuse();
+    SUBMIT_BATCH.with(|cell| *cell.borrow_mut() = batch);
+}
+
+/// Takes this thread's [`PreludeSends`] for a submission: empty, with the last
+/// one's capacity.
+fn take_prelude_sends() -> PreludeSends {
+    SUBMIT_PRELUDE_SENDS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// Returns it after the submission: lists and handles cleared (their
+/// `ID3D12CommandList`s released), capacity kept.
+fn give_prelude_sends(mut prelude: PreludeSends) {
+    prelude.reuse();
+    SUBMIT_PRELUDE_SENDS.with(|cell| *cell.borrow_mut() = prelude);
+}
+
+/// A texture `mips_send` moves, found once by its `Arc` pointer.
+struct Seen {
+    hosted: std::sync::Arc<crate::texevents::Hosted>,
+    texture: ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+}
+
+/// An op of `mips_send` with its texture indices resolved.
+enum ResolvedOp {
+    Upload { op_idx: usize, into: usize },
+    GpuUpload { op_idx: usize, into: usize },
+    Copy { op_idx: usize, from: usize, into: usize },
+}
+
+/// `mips_send`'s scratch, kept between submissions on the submitting thread.
+#[derive(Default)]
+struct MipsScratch {
+    seen: Vec<Seen>,
+    seen_idx: FastMap<usize, usize>,
+    shows: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
+    resolved: Vec<ResolvedOp>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    wave_state: Vec<Option<D3D12_RESOURCE_STATES>>,
+    wave_touched: Vec<usize>,
+    wave_ops: Vec<ResolvedOp>,
+    handles: Vec<u64>,
+}
+
+impl MipsScratch {
+    /// Between submissions: every entry dropped (its texture and shown
+    /// texture references with it), capacity kept.
+    fn reuse(&mut self) {
+        self.seen.reuse();
+        self.seen_idx.reuse();
+        self.shows.reuse();
+        self.resolved.reuse();
+        self.barriers.reuse();
+        self.wave_state.reuse();
+        self.wave_touched.reuse();
+        self.wave_ops.reuse();
+        self.handles.reuse();
+    }
+}
+
+thread_local! {
+    static MIPS_SCRATCH: std::cell::RefCell<MipsScratch> = std::cell::RefCell::new(MipsScratch::default());
+}
+
+/// Takes this thread's [`MipsScratch`]: empty, with the last one's capacity.
+fn take_mips_scratch() -> MipsScratch {
+    MIPS_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// Returns it after the submission: entries cleared, capacity kept.
+fn give_mips_scratch(mut scratch: MipsScratch) {
+    scratch.reuse();
+    MIPS_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
+}
+
 impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
@@ -7334,6 +7426,14 @@ impl PreludeSends {
     fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) {
         prepend_batch(&mut self.lists, target, ends);
     }
+
+    /// Between submissions: the lists (and their references) and the handles
+    /// dropped, the capacity kept.
+    fn reuse(&mut self) {
+        self.lists.reuse();
+        self.mips_sent.reuse();
+        self.heap_scatter = None;
+    }
 }
 
 /// Prepends `prefix` to `target` (preserving relative order in both) and
@@ -8432,11 +8532,6 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         crate::mips::prepare_burst(&ops);
-        struct Seen {
-            hosted: std::sync::Arc<Hosted>,
-            texture: ID3D12Resource,
-            state: D3D12_RESOURCE_STATES,
-        }
         // O(1) lookup by Arc pointer address (larpcity #4404) replacing O(N) Arc::ptr_eq scan.
         fn find(
             seen: &mut Vec<Seen>,
@@ -8466,44 +8561,48 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
-        let mut shows = Vec::new();
+        let mut scratch = take_mips_scratch();
+        let MipsScratch {
+            seen,
+            seen_idx,
+            shows,
+            resolved,
+            barriers,
+            wave_state,
+            wave_touched,
+            wave_ops,
+            handles,
+        } = &mut scratch;
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
-        enum ResolvedOp {
-            Upload { op_idx: usize, into: usize },
-            GpuUpload { op_idx: usize, into: usize },
-            Copy { op_idx: usize, from: usize, into: usize },
-        }
-        let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        resolved.reserve(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
-                    if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                    if let Some(i) = find(seen, seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
                 Op::GpuUpload { into, prepared, .. } => {
                     buffers.push(prepared.raw.clone());
                     gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
-                    if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                    if let Some(i) = find(seen, seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
                     }
                 }
                 Op::Copy { from, into, .. } => {
                     if let (Some(f), Some(i)) = (
-                        find(&mut seen, &mut seen_idx, from),
-                        find(&mut seen, &mut seen_idx, into),
+                        find(seen, seen_idx, from),
+                        find(seen, seen_idx, into),
                     ) {
                         resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
                     }
                 }
                 Op::Shows { handle, hosted } => {
-                    let _ = find(&mut seen, &mut seen_idx, hosted);
+                    let _ = find(seen, seen_idx, hosted);
                     shows.push((*handle, hosted.clone()));
                 }
             }
@@ -8513,10 +8612,8 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                wave_state.clear();
+                wave_state.resize(seen.len(), None);
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
@@ -8598,11 +8695,11 @@ impl Host {
                         }
                     }
                 };
-                for rop in resolved {
+                for rop in resolved.drain(..) {
                     match rop {
                         ResolvedOp::Upload { op_idx, into } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(seen, wave_state, wave_touched, wave_ops, barriers);
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -8612,7 +8709,7 @@ impl Host {
                         }
                         ResolvedOp::GpuUpload { op_idx, into } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(seen, wave_state, wave_touched, wave_ops, barriers);
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -8625,7 +8722,7 @@ impl Host {
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(seen, wave_state, wave_touched, wave_ops, barriers);
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -8641,13 +8738,13 @@ impl Host {
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                flush_wave(seen, wave_state, wave_touched, wave_ops, barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
-                    move_to(&mut seen, i, rest, &mut barriers);
+                    move_to(seen, i, rest, barriers);
                 }
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    list.ResourceBarrier(barriers);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8665,20 +8762,21 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
-        for s in &seen {
+        for s in seen.iter() {
             s.hosted.drained();
         }
-        for (_, hosted) in &shows {
+        for (_, hosted) in shows.iter() {
             hosted.set_sent(number);
         }
-        crate::texevents::handles_sent(&shows);
-        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        crate::texevents::handles_sent(shows.as_slice());
+        handles.clear();
+        handles.extend(shows.iter().map(|(handle, _)| *handle));
         // Publish the card reads only after ExecuteCommandLists, including
         // when this prelude is coalesced with a later graphics submission.
         if let Some(batch) = coalesce.as_deref_mut() {
-            batch.mips_sent.extend_from_slice(&handles);
+            batch.mips_sent.extend_from_slice(handles.as_slice());
         } else {
-            crate::mips::sent(&handles);
+            crate::mips::sent(handles.as_slice());
         }
         if ahead {
             self.card_sent(crate::queues::GRAPHICS);
@@ -8703,14 +8801,13 @@ impl Host {
         for hold in gpu_holds {
             retire(hold);
         }
-        drop(seen);
         drop(ops);
-        drop(shows);
-        let slots = crate::texevents::slots_showing_batch(&handles);
+        let slots = crate::texevents::slots_showing_batch(handles.as_slice());
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
+        give_mips_scratch(scratch);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -10902,7 +10999,7 @@ impl Host {
         // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
         // `ExecuteCommandLists` batch when submitting title work asynchronously
         // on `GRAPHICS` (never mix helper sends into `execute_own` present copies).
-        let mut prelude_sends = (late && !own && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
+        let mut prelude_sends = (late && !own && queue == crate::queues::GRAPHICS && coalesce_sends()).then(take_prelude_sends);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -10930,7 +11027,7 @@ impl Host {
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = take_batch();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -11157,6 +11254,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        give_batch(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -11367,6 +11465,9 @@ impl Host {
             };
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
+            }
+            if let Some(prelude) = prelude_sends.take() {
+                give_prelude_sends(prelude);
             }
             if defer_sends_signal {
                 let mark = marks.first().copied().unwrap_or(fence);
@@ -14101,6 +14202,15 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+
+    /// Between submissions: the gathered copies dropped (their shadows and
+    /// exact ranges with them), the map and vectors' capacity kept, and the
+    /// wide-bytes handle of the joined refresh let go.
+    fn reuse(&mut self) {
+        self.refreshes.reuse();
+        self.index.reuse();
+        self.wide_bytes = None;
     }
 }
 
@@ -18210,6 +18320,101 @@ mod prelude_sends_tests {
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod submit_scratch_tests {
+    use super::{
+        ResolvedOp, Reuse, give_batch, give_mips_scratch, give_prelude_sends, take_batch, take_mips_scratch,
+        take_prelude_sends,
+    };
+
+    #[test]
+    fn a_batch_keeps_its_maps_capacity_and_drops_entries_between_submissions() {
+        let mut first = take_batch();
+        for i in 0..1024 {
+            first.index.insert(i, i);
+        }
+        first.wide_bytes = Some(Default::default());
+        let capacity = first.index.capacity();
+        give_batch(first);
+
+        let mut next = take_batch();
+        assert!(next.index.is_empty(), "the last submission's copies were kept");
+        assert!(next.refreshes.is_empty(), "the last submission's refreshes were kept");
+        assert!(next.wide_bytes.is_none(), "a stale wide-bytes handle was kept");
+        assert!(next.index.capacity() >= capacity, "the map's capacity was not kept");
+        for i in 0..1024 {
+            next.index.insert(i, i);
+        }
+        assert_eq!(next.index.capacity(), capacity, "the second submission grew the map again");
+        give_batch(next);
+    }
+
+    #[test]
+    fn a_prelude_keeps_its_lists_capacity_and_drops_them_between_submissions() {
+        let mut first = take_prelude_sends();
+        first.lists.extend((0..64).map(|_| None));
+        first.mips_sent.extend(0..64u64);
+        let capacity = first.lists.capacity();
+        give_prelude_sends(first);
+
+        let next = take_prelude_sends();
+        assert!(next.lists.is_empty(), "the last submission's lists were kept");
+        assert!(next.mips_sent.is_empty(), "the last submission's mip handles were kept");
+        assert!(next.heap_scatter.is_none());
+        assert!(next.lists.capacity() >= capacity, "the list's capacity was not kept");
+        give_prelude_sends(next);
+    }
+
+    #[test]
+    fn mips_scratch_keeps_capacity_and_drops_entries_between_submissions() {
+        let mut first = take_mips_scratch();
+        first.seen_idx.insert(1, 0);
+        first.resolved.push(ResolvedOp::Upload { op_idx: 0, into: 0 });
+        first.barriers.reserve(8);
+        first.handles.extend(0..8u64);
+        let capacity = first.seen_idx.capacity();
+        give_mips_scratch(first);
+
+        let next = take_mips_scratch();
+        assert!(next.seen.is_empty(), "the last submission's textures were kept");
+        assert!(next.seen_idx.is_empty(), "the last submission's lookup was kept");
+        assert!(next.shows.is_empty());
+        assert!(next.resolved.is_empty());
+        assert!(next.barriers.is_empty());
+        assert!(next.handles.is_empty());
+        assert!(next.seen_idx.capacity() >= capacity, "the lookup's capacity was not kept");
+        give_mips_scratch(next);
+    }
+
+    #[test]
+    fn reuse_keeps_a_vectors_capacity_so_the_next_submission_does_not_reallocate() {
+        let mut v: Vec<u64> = Vec::with_capacity(1024);
+        v.extend(0..1024);
+        let at = v.as_ptr();
+        v.reuse();
+        assert!(v.is_empty());
+        v.extend(0..1024);
+        assert_eq!(v.as_ptr(), at, "reuse reallocated the vector");
+    }
+
+    #[test]
+    fn reuse_drops_the_elements_it_clears() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(Arc<AtomicUsize>);
+        impl Drop for Count {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut v: Vec<Count> = Vec::new();
+        v.extend((0..8).map(|_| Count(drops.clone())));
+        v.reuse();
+        assert_eq!(drops.load(Ordering::Relaxed), 8, "cleared elements were not dropped");
     }
 }
 
