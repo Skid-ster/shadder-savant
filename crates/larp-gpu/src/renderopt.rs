@@ -9,6 +9,10 @@ fn enabled(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }
 
+fn disabled(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+}
+
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
@@ -162,8 +166,11 @@ pub(crate) struct Mirror {
 impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
+        // Default on since the 2026-12-21 pairs: us/draw -3.7% / -2.2% and
+        // prep -2.6% / -3.8% in both orders (LARP_OPT_VIEW_MIRROR=1 vs unset).
+        // LARP_OPT_VIEW_MIRROR=0 restores the old behaviour.
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| !disabled("LARP_OPT_VIEW_MIRROR"))
             .then(|| {
                 Box::new(Self {
                     strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
