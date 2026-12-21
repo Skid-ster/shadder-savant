@@ -42,6 +42,14 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
 | `dd3a97d` | self-indexing shader cache prototype (`larp-pipeline/src/cache_pack.rs`): one append-only CRC-checked file, in-memory index, sidecar lock, atomic compaction, legacy fallback | 11 new tests; overhead 1,133,156 B for 25,753 entries (~0.14% of 795 MB); **live cache path untouched - switch pending** |
 | `78a01d2` | adopt vendored `fast-bcpack` for BCPack decode; A/B byte-identical across BC1/3/4/5/6H/7 at 16/1024/4096 blocks | hunt-measured on this i5-13400: BC7 1.77x, BC6H 1.89x, BC1/BC4 1.17x; **in-game A/B pending** |
 | `cc643e5` | LLVM gfx10 corpus conformance test: 20,140 encodings, named decode (`tests/llvm_names.rs`) | test only, no runtime change |
+| `696d447` | dispatch VOP3-encoded VINTERP (`0x200-0x202`) into the existing `Fields::Vintrp` | corpus 0 unnamed / 0 mismatches; known limit: interpolation modifiers dropped |
+| `c495306` | Absidian's root-binding promotion planner ported (`emit/abi.rs`, unwired) | 9 invariant tests; the promoted-stage cache needs the ABI first |
+| `9074d8b` | `PackCache` store selectable via `LARP_SHADER_CACHE_PACK` (default off) | switch tests 12 + 8; **in-game A/B pending**; rollback = unset |
+| `5bc5cff` | memoize container hash (`OnceLock`), strips and rules per `Shader` | ~28-44 us per program - microseconds, not milliseconds |
+| `1ba342b` | `SubmittedFences`: padded per-queue fences, `fetch_max` | red test: a plain store loses a higher fence; the SPSC ring is declined |
+| `bab93f6` | heapfeed per-stripe write orders for disjoint in-place copies | 13 tests; behind `LARP_HEAP_DIRECT` (opt-in) |
+| `3626316` | PSO wait bounded: newest frame owns the budget, atomic request+claim | root cause of the 3.9 s hitch; suite 591 passed |
+| `dc04240` | TLS layout-decode cache + O(1) shape compare (`tablefill.rs`, `draw.rs`) | release bench: decode 3.7x, shape compare 33.6x |
 
 ## Knob verdicts (2026-12-21, two pairs, both orders, insertq-only exe `CC77F37E`)
 
