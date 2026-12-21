@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -705,18 +705,23 @@ pub(crate) fn mips_changed(handles: &[u64]) {
         (&RANGED, &TABLE, N::Looked),
         (&RANGED_ENTRIES, &PLACED_TABLE, N::LookedPlaced),
     ] {
-        if let Some(ranged) = index.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let (looked, searched) = ranged.meeting_mips(handles, |i, &generation| {
-                clear_answer(table.made(i), generation);
-            });
-            count_n(counter, looked);
-            count_n(N::Searched, searched);
+        // Every stripe, one at a time: a change of a handle may meet a view in any.
+        for shard in index {
+            if let Some(ranged) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let (looked, searched) = ranged.meeting_mips(handles, |i, &generation| {
+                    clear_answer(table.made(i), generation);
+                });
+                count_n(counter, looked);
+                count_n(N::Searched, searched);
+            }
         }
     }
-    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting_mips(handles, |_, kept| mark_met(kept));
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+    for shard in &RANGED_PLACED {
+        if let Some(ranged) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let (looked, searched) = ranged.meeting_mips(handles, |_, kept| mark_met(kept));
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
 }
 
@@ -759,21 +764,26 @@ pub(crate) fn changed(start: u64, end: u64) {
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
-    // the log, [`take_kept`].)
-    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            clear_answer(entry_made(i), generation);
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
+    // the log, [`take_kept`].) Each stripe is taken alone, as a making holds
+    // only its own: a change waits per stripe, not for the whole index.
+    for shard in &RANGED {
+        if let Some(ranged) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                clear_answer(entry_made(i), generation);
+            });
+            count_n(N::Looked, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The same for the entries of placed textures and mip handles.
-    if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            clear_answer(PLACED_TABLE.made(i), generation);
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+    for shard in &RANGED_ENTRIES {
+        if let Some(ranged) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                clear_answer(PLACED_TABLE.made(i), generation);
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
@@ -782,10 +792,12 @@ pub(crate) fn changed(start: u64, end: u64) {
     // Once a view: one met already was counted by the change that met it.
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
-    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+    for shard in &RANGED_PLACED {
+        if let Some(ranged) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
@@ -1198,11 +1210,35 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         self.by_id.len()
     }
 }
+/// The range indexes are striped: a view's entry is in one stripe, by its id
+/// (the table entry's index, the placed entry's number, the record's words),
+/// so makings of different entries do not wait for one another. A change
+/// looks in every stripe, one at a time (never two at once: no deadlock).
+const RANGED_SHARDS: usize = 16;
+
+/// The stripe of table entry `i`.
+fn ranged_shard(i: u32) -> usize {
+    (i as usize) & (RANGED_SHARDS - 1)
+}
+
+/// The stripe of a view kept by the record words `key`.
+fn placed_shard(key: u64) -> usize {
+    ((key ^ (key >> 32)) as usize) & (RANGED_SHARDS - 1)
+}
+
+/// Entry `i`'s stripe of the range index `index`, locked.
+fn ranged_at(
+    index: &'static [Mutex<Option<Ranged<u32, u32>>>; RANGED_SHARDS],
+    i: u32,
+) -> MutexGuard<'static, Option<Ranged<u32, u32>>> {
+    index[ranged_shard(i)].lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The table's kept views with a range: by entry index, with the generation
-/// the view answers.
-static RANGED: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
+/// the view answers, in [`RANGED_SHARDS`] stripes by the index ([`ranged_at`]).
+static RANGED: [Mutex<Option<Ranged<u32, u32>>>; RANGED_SHARDS] = [const { Mutex::new(None) }; RANGED_SHARDS];
 /// The same of [`PLACED_TABLE`]'s.
-static RANGED_ENTRIES: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
+static RANGED_ENTRIES: [Mutex<Option<Ranged<u32, u32>>>; RANGED_SHARDS] = [const { Mutex::new(None) }; RANGED_SHARDS];
 
 /// Which records name which entries of [`PLACED_TABLE`].
 #[derive(Default)]
@@ -1288,16 +1324,22 @@ const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
 static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
-/// view. A view is put here and taken out with its map locked, where it is
-/// put into and taken out of the map (the map's lock first, then this one;
-/// [`changed`] takes this one alone). A view taken out is let go once this
-/// lock is let go, after it ended out of its map ([`retire`]).
-static RANGED_PLACED: Mutex<Option<Ranged<u64, Arc<Kept>>>> = Mutex::new(None);
+/// view, in [`RANGED_SHARDS`] stripes by the words ([`placed_shard`]). A view
+/// is put here and taken out with its map locked, where it is put into and
+/// taken out of the map (the map's lock first, then this one; [`changed`]
+/// takes this one alone). A view taken out is let go once this lock is let
+/// go, after it ended out of its map ([`retire`]).
+static RANGED_PLACED: [Mutex<Option<Ranged<u64, Arc<Kept>>>>; RANGED_SHARDS] = [const { Mutex::new(None) }; RANGED_SHARDS];
+
+/// The stripe of [`RANGED_PLACED`] the record `key` is in, locked.
+fn placed_at(key: u64) -> MutexGuard<'static, Option<Ranged<u64, Arc<Kept>>>> {
+    RANGED_PLACED[placed_shard(key)].lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Takes the view kept under record words `key` out of [`RANGED_PLACED`],
 /// for the caller to let go. Called with the record's map locked.
 fn unranged(key: u64) -> Option<Arc<Kept>> {
-    RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(key)
+    placed_at(key).as_mut()?.remove(key)
 }
 
 /// The map of [`SHARED`] the record `key` is in.
@@ -1756,15 +1798,18 @@ fn take_kept(i: u32, generation: u32) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    // Asked before the index's stripe (it may take the change log's lock):
+    // met_under settles it under the stripe.
+    let met = kept.range.map(|range| met_before(range, kept.stamp, mip_stamp));
     let old = {
-        let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranged = ranged_at(&RANGED, i);
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip_stamp)) {
+        if met.is_some_and(|met| met_under(kept.range, mip_stamp, met)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1836,15 +1881,18 @@ fn take_entry(r: &Record, make: bool) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    // Asked before the index's stripe (it may take the change log's lock):
+    // met_under settles it under the stripe.
+    let met = kept.range.map(|range| met_before(range, kept.stamp, mip_stamp));
     let old = {
-        let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranged = ranged_at(&RANGED_ENTRIES, i);
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip_stamp)) {
+        if met.is_some_and(|met| met_under(kept.range, mip_stamp, met)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1954,22 +2002,30 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     match make_kept(view, key) {
         Ok((kept, mip_stamp)) => {
             if let Some((start, end)) = kept.range {
-                let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                // A change told while it was made (after the stamp) that
-                // meets it: this bind uses it, no other finds it, and it
-                // ends now, counted as moved ([`MOVED`]: the list that takes
-                // its word is taken again at its next bind). (A change told
-                // after this look finds it in `ranged` and says so on it.)
-                if met_while_made((start, end), kept.stamp, mip_stamp) {
+                // Asked before the index's stripe (it may take the change
+                // log's lock): met_under settles it under the stripe.
+                let met = met_before((start, end), kept.stamp, mip_stamp);
+                let (met_now, was) = {
+                    let mut ranged = placed_at(key);
+                    // A change told while it was made (after the stamp) that
+                    // meets it: this bind uses it, no other finds it, and it
+                    // ends now, counted as moved ([`MOVED`]: the list that takes
+                    // its word is taken again at its next bind). (A change told
+                    // after this look finds it in `ranged` and says so on it.)
+                    if met_under(Some((start, end)), mip_stamp, met) {
+                        (true, None)
+                    } else {
+                        // (One left in the index under the record's words is in no
+                        // map: no look finds it.)
+                        (false, ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end))
+                    }
+                };
+                if met_now {
                     moved_now();
                     count(N::MetWhileMade);
                     retire(Ended::Kept(kept.clone()));
                     return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
                 }
-                // (One left in the index under the record's words is in no
-                // map: no look finds it.)
-                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
-                drop(ranged);
                 if let Some(was) = was {
                     retire(Ended::Kept(was));
                 }
@@ -1983,6 +2039,53 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         }
         Err(got) => got,
     }
+}
+
+/// What [`met_before`] found of a making's race with changes, for
+/// [`met_under`] to settle under the range index's stripe.
+#[derive(Clone, Copy)]
+struct Met {
+    /// A change told since the making's stamp met its range, or a mip moved.
+    met: bool,
+    /// The change count was the same before and after the look.
+    settled: bool,
+    /// The count after it.
+    after: u64,
+}
+
+/// Whether a change told since `stamp` met `range` (or its mip moved), looked
+/// at before the range index's stripe is taken, with the count read after:
+/// under the stripe, if the count is still `after` and no mip moved, nothing
+/// told since can have been missed ([`met_under`]).
+fn met_before(range: (u64, u64), stamp: u64, mip_stamp: u64) -> Met {
+    let mip = crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp;
+    let before = SEQ.load(SeqCst);
+    let met = mip || (before != stamp && met_since(stamp, range));
+    let after = SEQ.load(SeqCst);
+    Met { met, settled: before == after, after }
+}
+
+/// Whether the making must be taken as met, settled under the range index's
+/// stripe. [`changed`] moves the count and appends its range under one lock of
+/// the change log, and [`met_before`] scanned the log between two reads of the
+/// count. So:
+/// - a change that met the range and moved the count before the first read
+///   had its range in the log when the scan took it: `met` is true;
+/// - one that moves it after `after`: the stripe held here is taken after it
+///   by the change, which finds the inserted range and clears it; if it moved
+///   before this stripe was taken, the count read here is not `after`;
+/// - one that moves it between the count read here and the insert: the change
+///   waits for this stripe, then finds the range.
+/// So a range is published only if no change told since its stamp met it. An
+/// unsettled look is taken as met: nothing is published (this bind uses the
+/// view, no other finds it, and it is made again at its next bind).
+fn met_under(range: Option<(u64, u64)>, mip_stamp: u64, met: Met) -> bool {
+    if met.met {
+        return true;
+    }
+    let Some(range) = range else { return false };
+    let mip = crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp;
+    !(met.settled && !mip && SEQ.load(SeqCst) == met.after)
 }
 
 /// Checked under the relevant range index lock, before publishing a key.
@@ -2400,7 +2503,7 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+    for (table, index, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
             if page.live.load(Acquire) == 0 {
@@ -2435,11 +2538,12 @@ pub(crate) fn sweep() {
                     ended.push(Ended::Kept(kept));
                 }
                 // Under the entry's lock: a making of it inserts its range so.
-                // Entries whose kept view had no range are not in `ranged`.
-                if had_range
-                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                {
-                    ranged.remove((p * PAGE + n) as u32);
+                // Entries whose kept view had no range are not in the index.
+                if had_range {
+                    let id = (p * PAGE + n) as u32;
+                    if let Some(ranged) = ranged_at(index, id).as_mut() {
+                        ranged.remove(id);
+                    }
                 }
             }
         }
@@ -2458,10 +2562,12 @@ pub(crate) fn sweep() {
                 .collect();
             if !idle.is_empty() {
                 gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
-                if gone.iter().any(|view| view.range.is_some())
-                    && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                {
-                    unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+                if gone.iter().any(|view| view.range.is_some()) {
+                    for view in gone.iter().filter(|view| view.range.is_some()) {
+                        if let Some(ranged) = placed_at(view.key).as_mut() {
+                            unindexed.extend(ranged.remove(view.key));
+                        }
+                    }
                 }
                 count_n(N::LetGoPlaced, gone.len() as u64);
             }
@@ -2745,8 +2851,9 @@ pub(crate) fn line(frames: f64) {
             views.len()
         );
     }
-    let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
-    let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
+    let ranged: usize = RANGED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len)).sum();
+    let ranged_placed: usize =
+        RANGED_PLACED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len)).sum();
     let placed: usize =
         SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
@@ -2936,6 +3043,63 @@ mod tests {
         index.meeting_mips(&handles, |id, &generation| actual.push((id, generation)));
         assert_eq!(actual, expected);
         assert_eq!(actual, [(5, 5), (3, 3)]);
+    }
+
+    #[test]
+    fn rangeds_of_disjoint_entries_do_not_serialize() {
+        // One making holds entry 1's stripe; entry 2's is another stripe and
+        // is free. (With one stripe this fails: the second making waits.)
+        let held = ranged_at(&RANGED, 1);
+        let other = RANGED[ranged_shard(2)].try_lock();
+        assert!(other.is_ok(), "a making of entry 2 waits for entry 1's stripe");
+        drop(other);
+        drop(held);
+        assert_ne!(ranged_shard(1), ranged_shard(2), "the two entries must be in different stripes");
+    }
+
+    #[test]
+    fn placed_views_of_disjoint_records_do_not_serialize() {
+        let a = u64::from(7u32) << 32 | 1;
+        let b = u64::from(7u32) << 32 | 2;
+        let held = placed_at(a);
+        let other = RANGED_PLACED[placed_shard(b)].try_lock();
+        assert!(other.is_ok(), "a making of record {b:#x} waits for {a:#x}'s stripe");
+        drop(other);
+        drop(held);
+        assert_ne!(placed_shard(a), placed_shard(b), "the two records must be in different stripes");
+    }
+
+    #[test]
+    fn met_under_settles_only_a_look_no_change_has_overtaken() {
+        let range = Some((0x7000, 0x7100));
+        let clean = Met { met: false, settled: true, after: seq() };
+        // (A change told meanwhile moves the count; then the look is not clean.)
+        let after = clean.after;
+        let not_met = met_under(range, 0, clean);
+        if seq() == after {
+            assert!(!not_met, "a settled look with no change since is not met");
+        }
+        assert!(met_under(range, 0, Met { met: true, ..clean }), "a look that found a change is met");
+        assert!(met_under(range, 0, Met { settled: false, ..clean }), "an unsettled look is taken as met");
+        assert!(
+            met_under(range, 0, Met { after: u64::MAX, ..clean }),
+            "a count moved since the look is taken as met"
+        );
+        assert!(!met_under(None, 0, Met { settled: false, ..clean }), "no range: nothing to settle");
+    }
+
+    #[test]
+    fn met_before_reads_a_quiet_log_as_settled_and_not_met() {
+        let range = (0x8000, 0x8100);
+        let stamp = seq();
+        let met = met_before(range, stamp, 0);
+        let now = seq();
+        if now == stamp {
+            assert!(!met.met, "nothing was told since the stamp");
+            assert!(met.settled && met.after == stamp, "a quiet log is settled at the stamp");
+            assert!(!met_under(Some(range), 0, met));
+            assert_eq!(met_under(Some(range), 0, met), met_while_made(range, stamp, 0));
+        }
     }
 
     #[test]
