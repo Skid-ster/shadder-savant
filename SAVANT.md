@@ -20,10 +20,13 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
 
 ## What the numbers actually say
 
-- **fps tracks draws/frame**: ~5.9k draws -> 22-23 fps; ~7k draws -> 17.6 fps. Camera movement raises
-  draws, so walking drops fps with no separate "walking bug".
-- **The 28.15 fps reference was one favorable sample and is not reproducible.** Identical configs now
-  give 20.7-22.9 fps. Run-to-run spread is +/-3-4 fps and dominates the remaining knob effects.
+- **fps tracks draws/frame**: ~5.1k draws -> ~25.8 fps; ~7k draws -> 17.6 fps. Camera movement
+  raises draws, so walking drops fps with no separate "walking bug". Per-draw prep spans
+  3.0-4.3 us, so draws explain most of the fps spread but not all of it.
+- **The 28.15 fps reference was one favorable sample and is not reproducible.** Identical configs
+  give 20.7-26.5 fps; tonight's exact re-run of the reference settings gave 26.45 median
+  (23.8-26.9). Typical is ~24-26. Run-to-run spread is +/-3-4 fps and dominates the remaining
+  knob effects.
 - **Prep time drifted**: 13 ms early in the hunt, 17-19 ms later at the same draws. Attributed to
   background CPU contention (subagents/measurements), not thermals (CPU boosts 139-148%) and not a
   RAM leak (pools/modified list clean, ~11.5 GB free when idle).
@@ -63,13 +66,16 @@ DLSS ultra performance, ray reconstruction on, crowd/traffic 0%, texture detail 
 `small_cull_threshold 2`, frame gen off, Reflex on, tearing on. The A/B script sets
 `frame_rate = 60` for measurement and restores `settings.ini` afterwards.
 
-## Rejected knobs (all measured)
+## Rejected knobs (all measured, but several against a now-dead reference)
+
+The 28.15 reference anchored many of these verdicts - a challenger audit has queued fresh
+adjacent pairs for the ones decided within noise (workers, `DEFER_LISTS`, subrender, cull).
 
 | knob | fps |
 |---|---|
 | `LARP_THIN_CORES=1` | 21.35 |
 | `lod_scale` 0.25 | 21.5 |
-| `LARP_DEFER_LISTS=0` | 26.2 then 24.9 (not reproducible) |
+| `LARP_DEFER_LISTS=0` | 26.2 then 24.9 |
 | 8 maker threads | 25.05 |
 | `LARP_SUBMIT_AHEAD=1` | 23.35 |
 | subrender 6 | 26.25 |
@@ -82,13 +88,15 @@ DLSS ultra performance, ray reconstruction on, crowd/traffic 0%, texture detail 
 
 | branch | commit | what |
 |---|---|---|
-| `feat/insertq-thunk` | `e356e95` | native SSE2 thunk for `INSERTQ`/`EXTRQ` faults instead of an exception-handler round trip per instruction; CAS-guarded patch with emulation fallback |
-| `feat/stream-budget-cap` | `4ea6352` | cap an *asked* stream budget at a third of a small card's budget (port of port-gellhorn `fc1aaca`); on this 8 GB card the launcher's 3,200 MB ask becomes ~2,150-2,450 MB |
+| `feat/insertq-thunk` | `e356e95` | native SSE2 thunk for `INSERTQ`/`EXTRQ` faults instead of an exception-handler round trip per instruction; CAS-guarded patch with emulation fallback. A/B: 22.1 @ 6,447 draws (3.00 us/draw) vs 23.8 @ 3,960 (4.34) - inconclusive on fps, kept on per-draw evidence |
+| `feat/stream-budget-cap` | `4ea6352` | cap an *asked* stream budget at a third of a small card's budget (port of port-gellhorn `fc1aaca`); the 8 GB launcher's 3,200 MB ask becomes ~2,150-2,450 MB. A/B with `--stream-budget 3200`: 25.75 @ 5,135 (3.28 us/draw) vs 26.6 @ 3,934 (4.22) - per-draw favors the cap, no fps claim |
 | `perf/translator-locks` | `7d04611` | keep driver work off translating threads (the base of the two above) |
 
 ## The Savant loop
 
 A scheduled job runs every 2 hours in the lead session: it reads the queue and log, launches up to
-10 subagents on the highest-payoff open items, re-ranks the queue as results land, applies proven
-patches red-first, and pushes them here. Queue: `state/savant-queue.md`, log:
-`state/savant-log.md` (outside the repo, in the OpenCode temp directory).
+10 subagents on the highest-payoff open items (patch audits, a challenger that tries to falsify old
+conclusions, an outside-the-box angle, ecosystem scouting, measurement methodology, shaders,
+stability, docs), re-ranks the queue as results land, applies proven patches red-first, and pushes
+them here. Queue: `state/savant-queue.md`, log: `state/savant-log.md` (outside the repo, in the
+OpenCode temp directory).
