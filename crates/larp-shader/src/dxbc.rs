@@ -65,6 +65,25 @@ pub struct Container<'a> {
     /// The container's bytes (`size` of them): what the hash a program is known by is taken
     /// of.
     pub raw: &'a [u8],
+    /// The hash a program is known by ([`Container::hash`]), computed once and kept: a
+    /// container's bytes never change, and the same container is hashed at many call sites
+    /// of one translation.
+    pub(crate) hash: std::sync::OnceLock<u64>,
+}
+
+impl Default for Container<'_> {
+    /// An empty container: no bytes, no parts - for tests of the emitter that
+    /// only need the shape, not the data.
+    fn default() -> Self {
+        Self {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+            hash: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -111,6 +130,18 @@ impl<'a> Container<'a> {
             size: total,
             parts,
             raw: data,
+            hash: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The first 8 bytes of the BLAKE3 of [`raw`](Self::raw), big-endian, as a number: the hash
+    /// a program is known by (its 16 hex digits). Computed on first use and kept.
+    pub fn hash(&self) -> u64 {
+        *self.hash.get_or_init(|| {
+            #[cfg(test)]
+            hash_calls::bump();
+            let h = blake3::hash(self.raw);
+            u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
         })
     }
 
@@ -135,4 +166,24 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
     data.get(at..at + 8)
         .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         .ok_or(ShaderError::Malformed("truncated"))
+}
+
+/// Counts container hashes computed on this thread: tests only, to prove a container is
+/// hashed once and the hash kept ([`Container::hash`]).
+#[cfg(test)]
+pub(crate) mod hash_calls {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The calls since the last take.
+    pub(crate) fn take() -> usize {
+        CALLS.with(|c| c.replace(0))
+    }
 }

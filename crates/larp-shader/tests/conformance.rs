@@ -126,13 +126,7 @@ fn emit(native: &NativeProgram) -> Result<emit::HostShader, String> {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))
         .map_err(|e| format!("resource::track: {e}"))?;
     let io = io::raise(&p, native).map_err(|e| format!("io::raise: {e}"))?;
-    let c = Container {
-        digest: [0; 16],
-        version: (0, 0),
-        size: 0,
-        parts: Vec::new(),
-        raw: &[],
-    };
+    let c = Container::default();
     emit::emit(&c, native, &p, &st, &io, &res).map_err(|e| format!("emit: {e}"))
 }
 

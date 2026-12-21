@@ -77,6 +77,12 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The screen effects left out of its container ([`crate::shader_cache::postfx_strips`]),
+    /// looked for once: it is asked of the container at every translation and at the
+    /// replacement check after it, and on a reload.
+    strips: OnceLock<larp_shader::emit::Strips>,
+    /// The digest of its rules by hash ([`larp_shader::emit::rules_for`]), computed once.
+    rules: OnceLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,12 +121,18 @@ fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
-/// Reloads translated DXIL from the on-disk shader cache for `container`.
-fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
+/// Reloads translated DXIL from the on-disk shader cache for `container`, with the key
+/// work a `Shader` keeps already done.
+fn reload_dxil_memo(
+    container: &[u8],
+    quad: bool,
+    strips: larp_shader::emit::Strips,
+    rules: [u8; 32],
+) -> Option<Arc<[u8]>> {
     let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
+        crate::shader_cache::host_shader_quad_masked_with(container, strips, rules)
     } else {
-        crate::shader_cache::host_shader(container)
+        crate::shader_cache::host_shader_with(container, strips, rules)
     };
     match reloaded {
         Ok(host) => Some(Arc::from(host.dxil)),
@@ -185,6 +197,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                strips: OnceLock::new(),
+                rules: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -250,7 +264,8 @@ impl Shader {
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, fallback, &reload_dxil)
+        let (strips, rules) = (self.strips(), self.rules());
+        self.dxil_bytes_with(quad, fallback, &|c, q| reload_dxil_memo(c, q, strips, rules))
     }
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
@@ -264,7 +279,8 @@ impl Shader {
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &reload_dxil)
+        let (strips, rules) = (self.strips(), self.rules());
+        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &|c, q| reload_dxil_memo(c, q, strips, rules))
     }
     fn shed_dxil_if_safe_with(&self, quad: bool, enabled: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
         if !enabled || self.container.is_empty() {
@@ -274,7 +290,8 @@ impl Shader {
         shed_slot(slot, &self.container, quad, reload)
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &reload_dxil)
+        let (strips, rules) = (self.strips(), self.rules());
+        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &|c, q| reload_dxil_memo(c, q, strips, rules))
     }
     fn shed_unreplaced_if_safe_with(&self, enabled: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<u64> {
         if !enabled || self.container.is_empty() {
@@ -282,6 +299,16 @@ impl Shader {
         }
         shed_slot(&self.unreplaced, &self.container, false, reload)
     }
+    /// The screen effects left out of this program, looked for once.
+    fn strips(&self) -> larp_shader::emit::Strips {
+        *self.strips.get_or_init(|| crate::shader_cache::postfx_strips(&self.container))
+    }
+
+    /// The rules by hash that apply to this program, digested once.
+    fn rules(&self) -> [u8; 32] {
+        *self.rules.get_or_init(|| crate::shader_cache::rules(&self.container))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     #[inline(always)]
@@ -300,7 +327,8 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let strips = self.strips();
+                let mut done = translate(&self.container, false, spill_cell, strips, self.rules());
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -337,7 +365,7 @@ impl Shader {
                 // replacement's, as it was: there is no translation to leave them out of.
                 let stripped = !without
                     && done.is_ok()
-                    && crate::shader_cache::postfx_strips(&self.container).any()
+                    && strips.any()
                     && crate::shader_replace::has(&self.hash, self.stage);
                 if stripped {
                     tracing::info!(
@@ -449,7 +477,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, spill_cell, self.strips(), self.rules());
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -498,7 +526,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, None, self.strips(), self.rules());
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -625,6 +653,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        strips: OnceLock::new(),
+        rules: OnceLock::new(),
     }))
 }
 
@@ -655,6 +685,8 @@ fn translate(
     container: &[u8],
     quad_masked: bool,
     builder_spilled: Option<&OnceLock<bool>>,
+    strips: larp_shader::emit::Strips,
+    rules: [u8; 32],
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -668,9 +700,9 @@ fn translate(
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+        crate::shader_cache::host_shader_quad_masked_with(container, strips, rules)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader_with(container, strips, rules)?
     };
     Ok(native_half(host, programs))
 }
@@ -1412,13 +1444,33 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, strips: OnceLock::new(), rules: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
             KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    #[test]
+    fn a_shader_looks_up_its_strips_and_rules_once() {
+        // A header-only container: it parses, so the rules digest has something to read.
+        let mut bytes = vec![0u8; 0x20];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[0x18..0x1c].copy_from_slice(&(0x20u32).to_le_bytes());
+        let s = shader("pixel", &bytes, None, None);
+        let fresh_strips = crate::shader_cache::postfx_strips(&s.container);
+        let fresh_rules = crate::shader_cache::rules(&s.container);
+        crate::shader_cache::reset_looks();
+        assert_eq!(s.strips(), fresh_strips);
+        assert_eq!(s.strips(), fresh_strips);
+        assert_eq!(s.rules(), fresh_rules);
+        assert_eq!(s.rules(), fresh_rules);
+        assert_eq!(
+            crate::shader_cache::looks(),
+            (1, 1),
+            "each of the container's key parts is computed once and kept"
+        );
     }
     #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {

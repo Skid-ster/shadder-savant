@@ -90,7 +90,7 @@ fn emitted(body: &[u32], threads: u32, wave64: bool) -> Result<HostShader, Shade
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[], hash: Default::default() };
     let shader = super::emit(&c, &native, &p, &st, &io, &res)?;
     if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

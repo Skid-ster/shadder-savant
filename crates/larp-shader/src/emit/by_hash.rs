@@ -491,8 +491,7 @@ fn stripped_gone_of(h: u64) -> bool {
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
-    let h = blake3::hash(c.raw);
-    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+    c.hash()
 }
 
 /// The rule for the program in `c`, if it has one.
@@ -776,5 +775,35 @@ mod tiled_shadow_tests {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod container_hash_tests {
+    use super::*;
+
+    /// A minimal container: a header with no parts.
+    fn container() -> Vec<u8> {
+        let mut b = vec![0u8; 0x20];
+        b[..4].copy_from_slice(b"DXBC");
+        b[0x18..0x1c].copy_from_slice(&(0x20u32).to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_container_is_hashed_once_and_the_hash_is_its_blake3() {
+        let bytes = container();
+        let c = Container::parse(&bytes).expect("a header-only container parses");
+        crate::dxbc::hash_calls::take();
+        let first = hash(&c);
+        assert_eq!(hash(&c), first);
+        assert_eq!(hash(&c), first);
+        assert_eq!(
+            crate::dxbc::hash_calls::take(),
+            1,
+            "the container's blake3 is computed once, then kept"
+        );
+        let fresh = u64::from_be_bytes(blake3::hash(&bytes).as_bytes()[..8].try_into().expect("8 bytes"));
+        assert_eq!(first, fresh, "the kept hash equals a fresh one");
     }
 }

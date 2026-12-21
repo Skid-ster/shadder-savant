@@ -86,13 +86,7 @@ fn assert_translates(what: &str, make: &[u32]) {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let c = Container {
-        digest: [0; 16],
-        version: (0, 0),
-        size: 0,
-        parts: Vec::new(),
-        raw: &[],
-    };
+    let c = Container::default();
     let shader = emit::emit(&c, &native, &p, &st, &io, &res)
         .unwrap_or_else(|e| panic!("{what} followed by a read of its SCC: {e}"));
     if let Ok(mut v) =

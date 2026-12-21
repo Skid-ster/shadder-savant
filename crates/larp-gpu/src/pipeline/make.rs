@@ -2861,6 +2861,8 @@ mod tests {
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                strips: OnceLock::new(),
+                rules: OnceLock::new(),
             })
         };
         let vertex = shader("vertex");
