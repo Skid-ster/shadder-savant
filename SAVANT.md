@@ -31,6 +31,51 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
   background CPU contention (subagents/measurements), not thermals (CPU boosts 139-148%) and not a
   RAM leak (pools/modified list clean, ~11.5 GB free when idle).
 
+## What changed (recent commits, branch `feat/stream-budget-cap`)
+
+| commit | change | evidence / status |
+|---|---|---|
+| `9b7b954` | view mirror on by default (`renderopt.rs`, `Mirror::new`); `LARP_OPT_VIEW_MIRROR=0` restores the old path | both-order pairs: us/draw -3.7% / -2.2%, prep -2.6% / -3.8%; no fps claim; `LARP_OPT_RELEASE_HELD` stays opt-in (rejected) |
+| `d0a257a` | aside handoff seam for the heap buffer-view pass (`aside.rs`: `Coming<T>`, `begin`, `Pending::splice`; two tests) | design + tests only, **not wired**: `LARP_HEAP_PASS_ASIDE` is reserved, default off, read by no code; blockers in `state/proposals/impl-aside-heap.md` §5 |
+| `434236f` | RDNA2 ISA XML deltas: 27 MIMG g16/gather forms, `v_dot8_i32_i4`, `v_mac/v_mad_legacy_f32` -> `v_fmac/v_fma_legacy_f32`, g16 packed derivatives (`fields.rs`) | corpus 0 mismatches, 44 unnamed (all VOP3 `VINTERP`, separate gap); suite 171 + 18 integration |
+| `9252de6` | lock-free `is_buffer` bitset fast path on freed descriptor slots (`descriptor/host.rs`) | 11 new tests; `larp-gpu` suite 574 passed; standalone bitset bench 7.1x the locked path |
+| `dd3a97d` | self-indexing shader cache prototype (`larp-pipeline/src/cache_pack.rs`): one append-only CRC-checked file, in-memory index, sidecar lock, atomic compaction, legacy fallback | 11 new tests; overhead 1,133,156 B for 25,753 entries (~0.14% of 795 MB); **live cache path untouched - switch pending** |
+| `78a01d2` | adopt vendored `fast-bcpack` for BCPack decode; A/B byte-identical across BC1/3/4/5/6H/7 at 16/1024/4096 blocks | hunt-measured on this i5-13400: BC7 1.77x, BC6H 1.89x, BC1/BC4 1.17x; **in-game A/B pending** |
+| `cc643e5` | LLVM gfx10 corpus conformance test: 20,140 encodings, named decode (`tests/llvm_names.rs`) | test only, no runtime change |
+
+## Knob verdicts (2026-12-21, two pairs, both orders, insertq-only exe `CC77F37E`)
+
+| knob | verdict | us/draw (normal / reversed) | prep (normal / reversed) | what is claimed |
+|---|---|---|---|---|
+| `LARP_OPT_VIEW_MIRROR=1` | **adopted** as default (`9b7b954`) | 4.35 vs 4.517 (-3.7%) / 4.301 vs 4.399 (-2.2%) | -2.6% / -3.8% | prep and per-draw only; **no fps claim** (deltas inside the +/-3-4 spread) |
+| `LARP_OPT_RELEASE_HELD=1` | **rejected**, stays opt-in | 4.562 vs 4.423 (+3.1%) / 4.564 vs 4.382 (+4.2%) | +0.6% / +4.4% | nothing: worse per-draw and prep in both orders, no fps win |
+
+Honesty caveats: hitch counts contradict across orders for both knobs (150 vs 175 then 153 vs 86 for
+RELEASE_HELD; 112 vs 136 then 101 vs 88 for VIEW_MIRROR) - they are noise, not evidence. fps medians
+moved both ways and stay inside the run-to-run spread.
+
+## Open blockers
+
+- **Aside heap pass** (`d0a257a`, `impl-aside-heap.md` §5): device work could run in the worker
+  (`buffer_copy_watched` -> `shadow::found` -> `lookup` may create heaps/resources and queue uploads;
+  `shadow.rs:5744`, `:5787`, `:4467-4514`); raw heap lifetimes vs `Heap::drop` (`descriptor.rs:350-360`);
+  `HEAP_PICKS` vs `forget_heap` (`draw.rs:2363-2372`); the frame `MutexGuard` (`draw.rs:4666`);
+  `Deferred::refreshed` / `owned_use` ordering (`host.rs:4345-4351`, `draw.rs:4884-4890`).
+  The 12-17 ms payoff estimate is unmeasured and not claimed.
+- **fast-bcpack in-game A/B** (`78a01d2`): pending - confirm with `LARP_CARD_TIMES`
+  (`Phase::Unpack`, us/draw) and one `LARP_DSTORAGE_CACHE_CHECK=1` session
+  (`impl-fast-bcpack.md` §4.6, §5.6).
+- **Shader cache switch** (`dd3a97d`): pending - the live consumer is still the directory cache
+  (`larp-gpu/src/shader_cache.rs`, `static CACHE` at `:27`); the switch diff and rollback are in
+  `impl-shader-cache.md` §5, and the offline benchmark is still to do.
+- **BCPack test-encoder interop** (`impl-fast-bcpack.md` §2b): the two synthetic encoders disagree on
+  terminal rANS state/padding, so Shadder's test stream generator cannot validate fast-bcpack (and vice
+  versa); the old unit tests must keep running on `decode_impl`. This is not evidence about title data -
+  the 48-stream HolyRoses corpus passes with Shadder's table file against GDK-validated expectations.
+- **Ray reconstruction**: `ray_reconstruction = on` rendered the world pure white (ledger 09:52,
+  `screen-white.png`); off rendered correctly at 23.8 fps / 18.85 ms prep / 4000 draws. In-world numbers
+  taken with RR on are invalid for comparison; the "RR on" kept-config line above is unresolved.
+
 ## Struggles (honest list)
 
 - The **25 fps floor is not reached**. Worst windows are ~17-22 fps. The remaining tail is
@@ -67,6 +112,7 @@ both orders; fps unconfirmed),
 DLSS ultra performance, ray reconstruction on, crowd/traffic 0%, texture detail one step down,
 `small_cull_threshold 2`, frame gen off, Reflex on, tearing on. The A/B script sets
 `frame_rate = 60` for measurement and restores `settings.ini` afterwards.
+View mirror is on by default since `9b7b954`; `LARP_OPT_RELEASE_HELD` stays opt-in (rejected).
 
 ## Rejected knobs (all measured, but several against a now-dead reference)
 
