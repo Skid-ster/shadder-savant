@@ -556,7 +556,7 @@ fn rule(
                 return (false, false);
             }
             let accumulator = match name {
-                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_legacy_f32" => {
                     matches!(v.dst, Some(Operand::Vector { reg, .. })
                         if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
                 }

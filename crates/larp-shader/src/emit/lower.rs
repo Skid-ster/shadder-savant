@@ -1893,7 +1893,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     const PLAIN: &[&str] = &[
         "v_mov_b32", "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mul_legacy_f32",
         "v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32", "v_max_f32", "v_min_f32",
-        "v_fma_f32", "v_mad_f32", "v_mad_legacy_f32", "v_cvt_f32_u32", "v_cvt_f32_i32",
+        "v_fma_f32", "v_mad_f32", "v_mad_legacy_f32", "v_fma_legacy_f32", "v_cvt_f32_u32", "v_cvt_f32_i32",
         "v_cvt_u32_f32", "v_cvt_i32_f32", "v_add_nc_u32", "v_sub_nc_u32", "v_subrev_nc_u32",
         "v_mul_lo_u32", "v_mul_hi_u32", "v_lshlrev_b32", "v_lshrrev_b32", "v_ashrrev_i32",
         "v_and_b32", "v_or_b32", "v_xor_b32", "v_not_b32", "v_lshl_add_u32", "v_add3_u32",
@@ -11665,7 +11665,7 @@ impl<'a> Lower<'a> {
                 let rf = self.as_float(r);
                 float(self, rf)
             }
-            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+            "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
@@ -11680,11 +11680,12 @@ impl<'a> Lower<'a> {
                 };
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
-                    // Keep `v_mac_f32` / `v_mac_legacy_f32` unfused (`fmul` + `fadd`),
-                    // matching RDNA2 hardware semantics. Turning unfused MAC into DXIL
-                    // `FMad` breaks 1-ULP `SV_Position` invariance between depth prepass
-                    // and G-buffer passes (causing `DepthFunc = EQUAL` Z-fighting spots
-                    // on skinned characters below the neck).
+                    // Keep `v_mac_f32` / `v_mac_legacy_f32` / `v_fmac_legacy_f32` unfused
+                    // (`fmul` + `fadd`), matching RDNA2 hardware semantics. Turning
+                    // unfused MAC into DXIL `FMad` breaks 1-ULP `SV_Position` invariance
+                    // between depth prepass and G-buffer passes (causing
+                    // `DepthFunc = EQUAL` Z-fighting spots on skinned characters below
+                    // the neck).
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -11696,9 +11697,9 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
-            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
+            "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" | "v_fma_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let legacy = name == "v_mad_legacy_f32";
+                let legacy = matches!(name, "v_mad_legacy_f32" | "v_fma_legacy_f32");
                 // Keep unfused RDNA2 `v_mad_*` as separate `fmul` + `fadd` to preserve
                 // bit-exact `SV_Position` invariance across depth prepass / G-buffer passes.
                 let m = if legacy {

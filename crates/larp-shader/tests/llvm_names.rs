@@ -62,6 +62,18 @@ fn mnemonic(text: &str) -> &str {
     first
 }
 
+/// Two LLVM corpus generations name the legacy VALU ops differently: the old
+/// `gfx10_*.txt` files use Mesa's `v_mac_legacy_f32`/`v_mad_legacy_f32`, the
+/// newer `gfx1030_new.txt` and AMD's ISA use `v_fmac_legacy_f32`/`v_fma_legacy_f32`.
+/// They are the same opcodes, so compare them as aliases.
+fn canonical(name: &str) -> &str {
+    match name {
+        "v_mac_legacy_f32" => "v_fmac_legacy_f32",
+        "v_mad_legacy_f32" => "v_fma_legacy_f32",
+        _ => name,
+    }
+}
+
 #[test]
 fn llvm_gfx10_corpus_decodes_and_is_named() {
     let dir = corpus_dir();
@@ -118,7 +130,7 @@ fn llvm_gfx10_corpus_decodes_and_is_named() {
                             }
                         }
                         Some(got) => {
-                            let want_name = mnemonic(&want);
+                            let want_name = canonical(mnemonic(&want));
                             if got != want_name {
                                 let entry = wrong.entry(want_name.to_string()).or_insert((got.to_string(), 0));
                                 entry.1 += 1;
@@ -145,6 +157,125 @@ fn llvm_gfx10_corpus_decodes_and_is_named() {
         println!("  {s}");
     }
     assert_eq!(decode_errors, 0, "the decoder must accept every valid GFX10 encoding");
+}
+
+/// MIMG of `op`, two dwords (no NSA extras), then `s_endpgm`.
+fn mimg(op: u16) -> Vec<u8> {
+    let w0 = 0xF000_0000u32 | (u32::from(op & 0x7F) << 18) | (u32::from(op >> 7) & 1);
+    [w0, 0, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// VOP2 of `op`, one dword, then `s_endpgm`.
+fn vop2(op: u32) -> Vec<u8> {
+    [(op << 25) | (1 << 9) | 0x100, 0xBF81_0000]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
+
+/// VOP3 of `op`, two dwords, then `s_endpgm`.
+fn vop3(op: u32) -> Vec<u8> {
+    [(0x35 << 26) | (op << 16), 0, 0xBF81_0000]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
+
+/// VOP3P of `op`, two dwords, then `s_endpgm`.
+fn vop3p(op: u32) -> Vec<u8> {
+    [(0x33 << 26) | (op << 16), 0, 0xBF81_0000]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
+
+fn first_name(code: &[u8]) -> Option<&'static str> {
+    larp_shader::gfx10::decode(code).unwrap()[0].name()
+}
+
+/// The RDNA2 ISA names every opcode; the table must have the same names
+/// (rdna2-dis `generated.rs`, from AMD's machine-readable ISA XML).
+#[test]
+fn opcode_tables_match_the_amd_isa() {
+    // MIMG forms absent from Mesa's aco_opcodes.py.
+    const MIMG: &[(u16, &str)] = &[
+        (0x042, "image_load_by2"),
+        (0x043, "image_load_by4"),
+        (0x04a, "image_load_mip_by2"),
+        (0x04b, "image_load_mip_by4"),
+        (0x052, "image_store_by2"),
+        (0x053, "image_store_by4"),
+        (0x05a, "image_store_mip_by2"),
+        (0x05b, "image_store_mip_by4"),
+        (0x061, "image_gather4h"),
+        (0x062, "image_gather4h_pck"),
+        (0x063, "image_gather8h_pck"),
+        (0x070, "image_load_pck2"),
+        (0x071, "image_load_pck4"),
+        (0x073, "image_load_mip_pck2"),
+        (0x074, "image_load_mip_pck4"),
+        (0x076, "image_store_pck2"),
+        (0x077, "image_store_pck4"),
+        (0x079, "image_store_mip_pck2"),
+        (0x07a, "image_store_mip_pck4"),
+        (0x0e8, "image_sample_cd_g16"),
+        (0x0e9, "image_sample_cd_cl_g16"),
+        (0x0ea, "image_sample_c_cd_g16"),
+        (0x0eb, "image_sample_c_cd_cl_g16"),
+        (0x0ec, "image_sample_cd_o_g16"),
+        (0x0ed, "image_sample_cd_cl_o_g16"),
+        (0x0ee, "image_sample_c_cd_o_g16"),
+        (0x0ef, "image_sample_c_cd_cl_o_g16"),
+    ];
+    for &(op, want) in MIMG {
+        assert_eq!(first_name(&mimg(op)), Some(want), "MIMG {op:#05x}");
+    }
+    assert_eq!(first_name(&vop3p(0x18)), Some("v_dot8_i32_i4"));
+    // Mesa's names for the legacy multiply-accumulate ops differ from AMD's.
+    assert_eq!(first_name(&vop2(0x06)), Some("v_fmac_legacy_f32"));
+    assert_eq!(first_name(&vop3(0x140)), Some("v_fma_legacy_f32"));
+    // The VOP3 encoding of a VOP2 op resolves through the VOP2 table.
+    assert_eq!(first_name(&vop3(0x106)), Some("v_fmac_legacy_f32"));
+}
+
+/// Address dwords of the g16 sample forms, counted from LLVM's operand text:
+/// the 16-bit derivatives share one dword per pair.
+#[test]
+fn g16_sample_addresses_pack_derivatives() {
+    // (encoding words from gfx10_mimg.txt, LLVM's address register count)
+    const CASES: &[(&[u32], usize)] = &[
+        (&[0xf1a0_0f0b, 0x0040_0000, 0x0005_0402], 4), // sample_cd_g16 2D
+        (&[0xf1a0_0f01, 0x0040_0000], 2),              // sample_cd_g16 1D
+        (&[0xf1ac_0f0d, 0x0040_0000, 0x0605_0301, 0x0000_0007], 6), // sample_c_cd_cl_g16 2D
+        (&[0xf184_021a, 0x0021_4020, 0x0000_2221], 3), // gather4h CUBE
+    ];
+    for &(words, want) in CASES {
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let inst = &larp_shader::gfx10::decode(&code).unwrap()[0];
+        let larp_shader::gfx10::Fields::Image { addr, data, .. } = inst.fields(false) else {
+            panic!("{:?} is not an image op", inst.name())
+        };
+        let dwords: u8 = addr
+            .iter()
+            .map(|o| match o {
+                larp_shader::gfx10::Operand::Vector { dwords, .. } => *dwords,
+                _ => 1,
+            })
+            .sum();
+        assert_eq!(
+            usize::from(dwords),
+            want,
+            "{} address",
+            inst.name().unwrap()
+        );
+        if inst.name() == Some("image_gather4h") {
+            let larp_shader::gfx10::Operand::Vector { dwords, .. } = data else {
+                panic!("gather4h data is a vector range")
+            };
+            assert_eq!(dwords, 4, "gather4h returns four dwords");
+        }
+    }
 }
 
 /// `s_call_b64` is decoded (its target is a branch) but the IR builder

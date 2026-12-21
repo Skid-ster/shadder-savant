@@ -342,11 +342,12 @@ impl Instruction {
                     bit(w1, 31),
                 );
                 let (r128, tfe, lwe) = (bit(w0, 15), bit(w0, 16), bit(w0, 17));
-                let mut data = if name.starts_with("image_gather4") {
-                    4
-                } else {
-                    dmask.count_ones().max(1) as u8
-                };
+                let mut data =
+                    if name.starts_with("image_gather4") || name.starts_with("image_gather8") {
+                        4
+                    } else {
+                        dmask.count_ones().max(1) as u8
+                    };
                 if d16 {
                     data = data.div_ceil(2);
                 }
@@ -363,9 +364,14 @@ impl Instruction {
                         })
                         .collect()
                 };
-                let sampled = ["image_sample", "image_gather4", "image_get_lod"]
-                    .iter()
-                    .any(|p| name.starts_with(p));
+                let sampled = [
+                    "image_sample",
+                    "image_gather4",
+                    "image_gather8",
+                    "image_get_lod",
+                ]
+                .iter()
+                .any(|p| name.starts_with(p));
                 Fields::Image {
                     data: vector(w1 >> 8 & 0xFF, data + u8::from(tfe || lwe)),
                     addr,
@@ -818,9 +824,11 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
+    // g16 derivatives are 16-bit pairs: one dword per direction.
+    let deriv_dwords = if name.contains("_g16") { derivs } else { 2 * derivs };
     if a16 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
+        whole + deriv_dwords + packed
     }
 }
