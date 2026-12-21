@@ -1259,13 +1259,50 @@ mod tests {
         std::fs::remove_dir(root)
     }
 
+    /// Waits for the writer's queue to empty: `end` waits at most two seconds
+    /// by design and is a best effort, not a barrier, so writers slowed by a
+    /// loaded machine must not be taken as a failure.
+    fn wait_until_drained() {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while COUNTS.queue.load(Acquire) > 0 {
+            assert!(Instant::now() < deadline, "the writers write every queued entry");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
+        // Unique per run: a run that fails leaves its folder, and Windows
+        // reuses process ids.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let root = std::env::temp_dir().join(format!("larp-blob-writers-{}-{unique}", std::process::id()));
         std::fs::create_dir(&root)?;
         use_pipeline_cache(root.clone());
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
+
+        // A queued entry whose writer is held at its first disk step: the flush
+        // must not return while it is queued. The writer takes the parent
+        // folder's lock before making it (`ensure_parent_dir`).
+        let held = "ff000000000000000000000000000000";
+        let guard = created_dirs().write().unwrap_or_else(|e| e.into_inner());
+        queue(held, Arc::from(b"held".as_slice()), false);
+        let (flushed, flush_done) = std::sync::mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            end();
+            let _ = flushed.send(());
+        });
+        assert_eq!(
+            flush_done.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the flush waits for the queued entry"
+        );
+        drop(guard);
+        flush.join().unwrap();
+        wait_until_drained();
+        assert_eq!(validated_payload(&std::fs::read(path_of(dir, held))?), Some(b"held".as_slice()));
 
         let keys: Vec<_> = (0..32).map(|i| format!("{i:032x}")).collect();
         for name in &keys {
@@ -1275,7 +1312,14 @@ mod tests {
         queue(last, Arc::from(b"replacement".as_slice()), true);
         end();
 
-        assert_eq!(COUNTS.queue.load(Acquire), 0);
+        // The flush waits at most two seconds by design (see `end`); it is a
+        // best effort at shutdown, not a barrier. On a loaded machine the
+        // writers, below normal priority in play, can take longer, so wait for
+        // the queue itself before judging the entries.
+        wait_until_drained();
+        let began = Instant::now();
+        end();
+        assert!(began.elapsed() < Duration::from_secs(5), "a flush of an empty queue does not wait");
         for name in &keys {
             let path = path_of(dir, name);
             let bytes = std::fs::read(&path)?;
@@ -1297,6 +1341,8 @@ mod tests {
             std::fs::remove_file(path)?;
             assert!(!valid_payload(name));
         }
+        std::fs::remove_file(path_of(dir, held))?;
+        std::fs::remove_dir(dir.join("ff"))?;
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
