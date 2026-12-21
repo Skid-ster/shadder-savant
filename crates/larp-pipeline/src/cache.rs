@@ -22,6 +22,11 @@ impl CacheKey {
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
+
+    /// The raw key bytes, for stores that index by them.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
 }
 
 /// Content-addressed store under the user's cache directory.
