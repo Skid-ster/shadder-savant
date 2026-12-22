@@ -83,6 +83,9 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let Some(Some(paging_device)) = DEVICE.get() else {
         return false;
     };
+    // WDDM priority tagging, off unless LARP_RESIDENCY_PRIORITY asks for it
+    // (crate::residency_priority); a no-op when off, so paging is unchanged.
+    crate::residency_priority::tag_resource(device, resource);
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. The caller has yet to publish the texture.
     let free = paging().free.pop();
