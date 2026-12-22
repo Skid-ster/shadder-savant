@@ -1,0 +1,11 @@
+[package]
+name = "larp-settings-core"
+description = "Shared setting metadata, startup decisions and portable configuration (lmb.toml) for Larp."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
