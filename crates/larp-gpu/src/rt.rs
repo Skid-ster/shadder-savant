@@ -109,6 +109,7 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod ptlas;
 mod scratch;
 mod upload_slab;
 
