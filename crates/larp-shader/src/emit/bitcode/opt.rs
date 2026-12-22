@@ -62,6 +62,14 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+// Calls of [`Module::wave_uniform_set`] on this thread, so a test can pin
+// which passes build it (test builds only; each test runs on its own
+// thread).
+#[cfg(test)]
+thread_local! {
+    static WAVE_UNIFORM_SET_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -6291,6 +6299,8 @@ impl Module {
 
     /// Computes which SSA values are guaranteed wave-uniform across all active lanes.
     fn wave_uniform_set(&self) -> Vec<bool> {
+        #[cfg(test)]
+        WAVE_UNIFORM_SET_CALLS.with(|c| c.set(c.get() + 1));
         let mut uni = vec![false; self.insts.len()];
         let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
         let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -7093,26 +7103,20 @@ impl Module {
         {
             return false;
         }
-        let uni = self.wave_uniform_set();
-        let is_u = |v: V| match v {
-            V::Const(_) | V::Global(_) | V::Func(_) => true,
-            V::Inst(i) => uni[i as usize],
+        // The wave-uniform set is a fixed point over every instruction, and
+        // the use counts another walk: both are only read once a loop has
+        // matched every structural check, so most modules pay nothing for
+        // them.
+        let mut uni: Option<Vec<bool>> = None;
+        let is_u = |m: &Self, uni: &mut Option<Vec<bool>>, v: V| -> bool {
+            match v {
+                V::Const(_) | V::Global(_) | V::Func(_) => true,
+                V::Inst(i) => uni.get_or_insert_with(|| m.wave_uniform_set())[i as usize],
+            }
         };
         let tree = self.dominator_tree();
         let n = self.blocks.len();
-        let mut uses = vec![0u32; self.insts.len()];
-        for blk in &self.blocks {
-            for &id in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        uses[u as usize] += 1;
-                    }
-                });
-            }
-            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
-                uses[c as usize] += 1;
-            }
-        }
+        let mut uses: Option<Vec<u32>> = None;
 
         let match_add_one = |insts: &[Inst], v: V| -> Option<u32> {
             let V::Inst(id) = v else { return None };
@@ -7400,7 +7404,10 @@ impl Module {
                 continue;
             }
 
-            if !is_u(handle) || !is_u(base) || !is_u(count) {
+            if !is_u(self, &mut uni, handle)
+                || !is_u(self, &mut uni, base)
+                || !is_u(self, &mut uni, count)
+            {
                 continue;
             }
             let pre_uniform = {
@@ -7448,7 +7455,7 @@ impl Module {
                                 continue;
                             }
                             if let Some(Term::CondBr(c, t, f)) = self.blocks[x].term
-                                && !is_u(c)
+                                && !is_u(self, &mut uni, c)
                                 && (!visited[t] || !visited[f] || can_escape[t] || can_escape[f])
                             {
                                 ok = false;
@@ -7485,6 +7492,22 @@ impl Module {
                 }
             }
             let mut leaks = false;
+            let uses = uses.get_or_insert_with(|| {
+                let mut uses = vec![0u32; self.insts.len()];
+                for blk in &self.blocks {
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(u) = v {
+                                uses[u as usize] += 1;
+                            }
+                        });
+                    }
+                    if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                        uses[c as usize] += 1;
+                    }
+                }
+                uses
+            });
             for b in [hdr, latch_blk] {
                 for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                     let allowed_extra = u32::from(id == match_id);
@@ -11734,6 +11757,31 @@ mod pr3145_tests {
                 matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
             }),
             "uniform waveReadLaneFirst should fold away"
+        );
+    }
+
+    /// The wave-uniform set is a fixed point over every instruction: the
+    /// interval-scan pass must not build it for a module that has no loop of
+    /// the shape it rewrites.
+    #[test]
+    fn interval_scan_pass_builds_no_wave_uniform_set_without_a_candidate() {
+        let Kit { mut m, b, .. } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.function("dx.op.rawBufferLoad.f32", fty, Some(Attr::ReadOnly), false);
+        let mut cur = b;
+        for _ in 0..5 {
+            let next = m.new_block();
+            m.terminate(cur, Term::Br(next));
+            cur = next;
+        }
+        m.terminate(cur, Term::Ret);
+        let before = WAVE_UNIFORM_SET_CALLS.with(|c| c.get());
+        assert!(!m.rewrite_interval_scan_loops());
+        let after = WAVE_UNIFORM_SET_CALLS.with(|c| c.get());
+        assert_eq!(
+            after, before,
+            "no interval-scan candidate: the wave-uniform set is never built"
         );
     }
 
