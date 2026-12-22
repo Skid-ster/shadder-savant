@@ -110,6 +110,7 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 mod scratch;
+mod upload_slab;
 
 fn small_vram_gpu() -> bool {
     let mem = crate::host::host().map_or(0, |h| h.adapter_memory());
@@ -1076,15 +1077,152 @@ struct LiveSlabCursor {
 
 static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
 
+/// Slabs the upload sub-allocator packs [`Live`] snapshots into, with their resources
+/// (`LARP_RT_UPLOAD_SUBALLOC`, default OFF).
+struct SubSlabs {
+    ranges: upload_slab::Pool,
+    slabs: BTreeMap<u64, Arc<LiveSlab>>,
+}
+
+static SUB_SLABS: Mutex<Option<SubSlabs>> = Mutex::new(None);
+
+/// A slice taken from a [`SubSlabs`] slab: dropping it retires the slice behind the next
+/// submission, so a list still reading it keeps it until that submission has run.
+struct UploadLease {
+    /// The slab, kept until the slice is retired.
+    #[allow(dead_code)]
+    slab: Arc<LiveSlab>,
+    slab_id: u64,
+    offset: u64,
+    len: u64,
+    /// Whether the slice held another snapshot's bytes (clear it before writing).
+    reused: bool,
+}
+
+impl Drop for UploadLease {
+    fn drop(&mut self) {
+        // The command list being recorded may not have incremented `started` yet: the
+        // slice is free only once the submission after this one has finished.
+        let retired_at = crate::host::started().saturating_add(1);
+        let mut guard = SUB_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = guard.as_mut() {
+            pool.ranges.retire(self.slab_id, self.offset, self.len, retired_at);
+        }
+    }
+}
+
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
 struct LiveGpu {
     slab: Arc<LiveSlab>,
     table_gpu: u64,
     offsets_gpu: u64,
+    /// The sub-allocator's slice, kept while the GPU addresses are used.
+    lease: Option<Arc<UploadLease>>,
+}
+
+/// Writes a snapshot's `table` and `offsets` at `at` of `slab`, the offsets at `offsets_at`
+/// (an empty array is 16 zero bytes).
+///
+/// # Safety
+/// `[at, at + offsets_at + max(offsets.len() * 4, 16))` must be a slice the caller owns in
+/// `slab`.
+unsafe fn write_live_tables(slab: &LiveSlab, at: u64, offsets_at: u64, table: &[u64], offsets: &[u32]) {
+    // SAFETY: by the contract.
+    unsafe {
+        let base_ptr = slab.data.add(at as usize);
+        if table.is_empty() {
+            std::ptr::write_bytes(base_ptr, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), base_ptr, table.len() * 8);
+        }
+        let offsets_ptr = base_ptr.add(offsets_at as usize);
+        if offsets.is_empty() {
+            std::ptr::write_bytes(offsets_ptr, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_ptr, offsets.len() * 4);
+        }
+    }
+}
+
+/// A slice for `total` bytes from [`SUB_SLABS`], or `None` when the request is larger than
+/// a slab (the caller then uses a dedicated slab).
+fn suballoc(total: u64) -> Option<(Arc<LiveSlab>, u64, Arc<UploadLease>)> {
+    let len = upload_slab::slice_len(total)?;
+    let finished = crate::host::finished();
+    let mut dropped = Vec::new();
+    let hit = {
+        let mut guard = SUB_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(|| SubSlabs {
+            ranges: upload_slab::Pool::new(),
+            slabs: BTreeMap::new(),
+        });
+        for id in pool.ranges.drain_retired(finished) {
+            if let Some(slab) = pool.slabs.remove(&id) {
+                dropped.push(slab);
+            }
+        }
+        pool.ranges.take(len).and_then(|hit| pool.slabs.get(&hit.slab_id).cloned().map(|slab| (slab, hit)))
+    };
+    drop(dropped);
+    let (slab, slab_id, offset, reused) = match hit {
+        Some((slab, hit)) => (slab, hit.slab_id, hit.offset, hit.reused),
+        None => {
+            let host = host()?;
+            let (resource, data) = host
+                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, upload_slab::SLAB)
+                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, upload_slab::SLAB))?;
+            crate::host::name(&resource, || "host ray tracing: live bottom-level table slab (sub-allocated)".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap: upload_slab::SLAB });
+            let mut guard = SUB_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = guard.get_or_insert_with(|| SubSlabs {
+                ranges: upload_slab::Pool::new(),
+                slabs: BTreeMap::new(),
+            });
+            // Another recording thread may have added a slab while the device call ran:
+            // pack into it and let ours go after unlocking.
+            if let Some(hit) = pool.ranges.take(len) {
+                let other = pool.slabs.get(&hit.slab_id).cloned().expect("a slab with ranges");
+                drop(guard);
+                (other, hit.slab_id, hit.offset, hit.reused)
+            } else {
+                let slab_id = pool.ranges.add_slab();
+                pool.slabs.insert(slab_id, slab.clone());
+                let hit = pool.ranges.take(len).expect("a fresh slab takes a fitting slice");
+                drop(guard);
+                (slab, slab_id, hit.offset, hit.reused)
+            }
+        }
+    };
+    let lease = Arc::new(UploadLease { slab: slab.clone(), slab_id, offset, len, reused });
+    Some((slab, offset, lease))
 }
 
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
+    if upload_slab::on()
+        && let Some((slab, slice_at, lease)) = suballoc(total)
+    {
+        if lease.reused {
+            // SAFETY: the fence said no submission reads this slice; clear it so bytes the
+            // writes below do not cover read as zero, as on a fresh slice.
+            unsafe {
+                std::ptr::write_bytes(slab.data.add(slice_at as usize), 0, lease.len as usize);
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+            }
+        }
+        // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
+        unsafe { write_live_tables(&slab, slice_at, offsets_at, table, offsets) };
+        let base_gpu = slab.gpu + slice_at;
+        return Some(LiveGpu {
+            slab,
+            table_gpu: base_gpu,
+            offsets_gpu: base_gpu + offsets_at,
+            lease: Some(lease),
+        });
+    }
     let existing = {
         let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
         cur.as_mut().and_then(|c| {
@@ -1119,22 +1257,9 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         }
     };
     // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
-    unsafe {
-        let base_ptr = slab.data.add(slice_at as usize);
-        if table.is_empty() {
-            std::ptr::write_bytes(base_ptr, 0, 16);
-        } else {
-            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), base_ptr, table.len() * 8);
-        }
-        let offsets_ptr = base_ptr.add(offsets_at as usize);
-        if offsets.is_empty() {
-            std::ptr::write_bytes(offsets_ptr, 0, 16);
-        } else {
-            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_ptr, offsets.len() * 4);
-        }
-    }
+    unsafe { write_live_tables(&slab, slice_at, offsets_at, table, offsets) };
     let base_gpu = slab.gpu + slice_at;
-    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
+    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at, lease: None })
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
@@ -1253,6 +1378,7 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
         && let Some(res) = &gpu.slab.resource
     {
         list.keep(res);
+        keep_lease(list, &gpu.lease);
         return Some([gpu.table_gpu, gpu.offsets_gpu]);
     }
     // Fallback when LiveSlab allocation failed: pack into per-list upload scratch.
@@ -1307,6 +1433,16 @@ fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
         && list.first(Arc::as_ptr(span) as usize)
     {
         list.hold(Box::new(span.clone()));
+    }
+}
+
+/// `list` keeps the sub-allocator slice of a snapshot's table (if it has one) until it is
+/// reset: once. A slice is not reused while a list that may read it is not reset.
+fn keep_lease(list: &HostList, lease: &Option<Arc<UploadLease>>) {
+    if let Some(lease) = lease
+        && list.first(Arc::as_ptr(lease) as usize)
+    {
+        list.hold(Box::new(lease.clone()));
     }
 }
 
