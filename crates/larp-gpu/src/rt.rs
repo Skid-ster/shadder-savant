@@ -109,6 +109,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod scratch;
+
 fn small_vram_gpu() -> bool {
     let mem = crate::host::host().map_or(0, |h| h.adapter_memory());
     mem > 0 && mem < (9 << 30)
@@ -3516,6 +3518,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Per-thread reusable lists (`LARP_RT_RECORD_SCRATCH`, default off): only their
+    // heap capacity survives a call, cleared before it is returned.
+    let mut kept = scratch::take();
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3526,7 +3531,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         })
         .sum();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut written: Vec<ID3D12Resource> = std::mem::take(&mut kept.written);
     let mut instances_prepared = InstanceBatch::default();
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
@@ -3592,7 +3597,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
-    let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    let mut tables: Vec<(usize, InstanceTable)> = std::mem::take(&mut kept.tables);
     let mut table_upload = None;
     let mut bound_table = None;
     for (k, job) in jobs.iter_mut().enumerate() {
@@ -3671,16 +3676,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     // The builds.
-    let mut descs = Vec::new();
+    let mut descs = std::mem::take(&mut kept.descs);
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut build_memory = Vec::new();
+    let mut build_memory = std::mem::take(&mut kept.scratch_at);
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut writes: Vec<(usize, Arc<Range>)> = std::mem::take(&mut kept.writes);
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
     let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
@@ -3689,7 +3694,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> =
+        std::mem::take(&mut kept.tops);
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3959,6 +3965,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // Scoped to the instance dispatch's shared writes: the pool and counts.
             unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
         }
+        kept.give(written, tables, descs, build_memory, writes, tops);
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3977,6 +3984,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // Scoped to the instance dispatch's shared writes: the pool and counts.
                 unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
             }
+            kept.give(written, tables, descs, build_memory, writes, tops);
             return passes;
         };
         Some(scratch)
@@ -4015,7 +4023,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+        for ((desc, k, slot), &(at, scratch_size, result_size)) in descs.iter_mut().zip(&build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -4053,6 +4061,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.keep(scratch);
     }
     drop(jobs);
+    kept.give(written, tables, descs, build_memory, writes, tops);
     passes
 }
 
