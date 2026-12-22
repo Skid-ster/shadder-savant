@@ -2096,12 +2096,47 @@ impl<T: StoreTexture> Store<T> {
         Some((s.hosted.clone(), s.hashes.clone()))
     }
 
+    /// A finer set of `name`'s source in the store that a handle of
+    /// description `key` could be given ([`Store::find`]): made, and of that
+    /// description. Only such a set lets a coarser one go.
+    fn has_usable_finer(&self, name: Name, key: &[u32; 14]) -> bool {
+        self.by_content.finer(name).any(|first| {
+            self.by_name
+                .get(&Name { first, ..name })
+                .is_some_and(|s| s.key == *key && !s.hosted.unmade())
+        })
+    }
+
+    /// Whether the kept side is at its ceiling with `adding` more bytes. Only
+    /// then does a coarser kept set make way for a finer one of its source:
+    /// with room to spare it stays, for a re-stream that starts coarse.
+    ///
+    /// This is the low-risk variant of the port plan (3a): exactly the
+    /// ceiling [`Store::trim_to_limit`] enforces, since this lineage has no
+    /// cached card-pressure deficit (`pressure_need`) to add. The cost is
+    /// eagerness under card pressure only: a coarser set is retired when the
+    /// kept side is at its ceiling, not merely when the card is short.
+    fn short_of_room(&self, adding: u64) -> bool {
+        self.limit == 0 || self.kept_bytes.saturating_add(adding) > self.limit
+    }
+
     /// `hosted`, a complete texture of `name` that a handle shows from now
     /// on, made by a change that was not found: the store's, with that
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>) -> bool {
+        self.enter_at(name, key, hosted, hashes, crate::frame::current())
+    }
+
+    fn enter_at(
+        &mut self,
+        name: Name,
+        key: [u32; 14],
+        hosted: &T,
+        hashes: Option<Arc<Hashes>>,
+        frame: u64,
+    ) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -2112,28 +2147,96 @@ impl<T: StoreTexture> Store<T> {
             add(SUPERSEDED, 1);
         }
         self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.drop_coarser_kept(name, frame);
         true
+    }
+
+    /// Drops older coarser kept entries (`entry.first > name.first`) for the
+    /// same `(path, index)` when a finer level set is inserted or kept, if
+    /// the finer one is made, the coarser ones are of its description, and
+    /// the store is short of room ([`Store::short_of_room`]).
+    /// Retaining the index in place avoids allocating a temporary name list.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
+        let Some(finer_key) = self.by_name.get(&name).filter(|s| !s.hosted.unmade()).map(|s| s.key) else {
+            return;
+        };
+        if !self.short_of_room(0) {
+            return;
+        }
+        let key = (name.path, name.index);
+        let mut empty = false;
+        if let Some(levels) = self.by_content.0.get_mut(&key) {
+            levels.retain(|&first| {
+                if first <= name.first {
+                    return true;
+                }
+                let candidate = Name { path: name.path, index: name.index, first };
+                let stored = self.by_name.get(&candidate);
+                // Every change to `by_name` goes through `insert_entry` and
+                // `remove_entry`; release builds still drop a stale level.
+                debug_assert!(stored.is_some(), "{candidate:?} is in the content index but not in the store");
+                let Some(stored) = stored else { return false };
+                if stored.users > 0 || stored.key != finer_key {
+                    return true;
+                }
+                if let Some(removed) = self.by_name.remove(&candidate) {
+                    self.kept.remove(&removed.since);
+                    self.kept_bytes = self.kept_bytes.saturating_sub(removed.bytes);
+                    if !removed.hosted.leaving() {
+                        self.going.push_back((crate::host::started(), frame, removed.bytes));
+                    }
+                    // No `deferred` here: the texture drops under the MIPS
+                    // lock as `drop_named`'s does (the lock is released before
+                    // anything is destroyed, `crate::host::retire`).
+                }
+                false
+            });
+            empty = levels.is_empty();
+        }
+        if empty {
+            self.by_content.0.remove(&key);
+        }
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
-    /// none left it is kept, if the host made it; else it leaves the store.
+    /// none left it is kept, if the host made it (and, when the store is
+    /// short of room, no usable finer mip set of the same texture is in it);
+    /// else it leaves the store.
     fn release(&mut self, name: Name, hosted: &T) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return;
-        }
-        let Some(bytes) = s.hosted.bytes() else {
+        self.release_at(name, hosted, crate::frame::current(), |store| store.trim());
+    }
+
+    fn release_at(&mut self, name: Name, hosted: &T, frame: u64, trim: impl FnOnce(&mut Self)) {
+        let (bytes, key) = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return;
+            }
+            (s.hosted.bytes(), s.key)
+        };
+        let Some(bytes) = bytes else {
             self.remove_entry(name);
             return;
         };
+        if self.short_of_room(bytes) && self.has_usable_finer(name, &key) {
+            if let Some(removed) = self.remove_entry(name) {
+                if !removed.hosted.leaving() {
+                    self.going.push_back((crate::host::started(), frame, bytes));
+                }
+            }
+            return;
+        }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes) = (self.tick, bytes);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.drop_coarser_kept(name, frame);
+        trim(self);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -4243,6 +4346,10 @@ mod store_content_tests {
         fn unmade() -> Self {
             Self(Arc::new(FakeState { bytes: None, leaving: false }))
         }
+
+        fn leaving(bytes: u64) -> Self {
+            Self(Arc::new(FakeState { bytes: Some(bytes), leaving: true }))
+        }
     }
 
     impl StoreTexture for FakeTexture {
@@ -4347,6 +4454,202 @@ mod store_content_tests {
         idx.remove(mip4);
         assert!(!idx.0.contains_key(&(10, 20)));
         assert!(idx.0.contains_key(&(10, 21)));
+    }
+
+    #[test]
+    fn short_of_room_only_when_the_kept_side_is_at_its_ceiling() {
+        let mut store = Store::<FakeTexture> { limit: 100, ..Store::default() };
+        assert!(!store.short_of_room(100));
+        assert!(store.short_of_room(101));
+        store.kept_bytes = 60;
+        assert!(!store.short_of_room(40));
+        assert!(store.short_of_room(41));
+        store.limit = 0;
+        assert!(store.short_of_room(0));
+    }
+
+    fn enter(store: &mut Store<FakeTexture>, name: Name, texture: &FakeTexture, frame: u64) {
+        enter_with_key(store, name, [0; 14], texture, frame);
+    }
+
+    fn enter_with_key(store: &mut Store<FakeTexture>, name: Name, key: [u32; 14], texture: &FakeTexture, frame: u64) {
+        assert!(store.enter_at(name, key, texture, None, frame));
+        assert_consistent(store);
+    }
+
+    fn release(store: &mut Store<FakeTexture>, name: Name, texture: &FakeTexture, frame: u64) {
+        store.release_at(name, texture, frame, |_| {});
+        assert_consistent(store);
+    }
+
+    /// A store with room to spare: nothing makes a coarser set go.
+    fn roomy() -> Store<FakeTexture> {
+        Store { limit: u64::MAX, ..Store::default() }
+    }
+
+    fn keep(store: &mut Store<FakeTexture>, name: Name, texture: &FakeTexture, frame: u64) {
+        enter(store, name, texture, frame);
+        release(store, name, texture, frame);
+    }
+
+    #[test]
+    fn entering_finer_drops_only_coarser_kept_variants() {
+        let mut store = Store::<FakeTexture>::default();
+        let coarse_kept = name(3, 7, 6);
+        let coarse_live = name(3, 7, 8);
+        let fine = name(3, 7, 2);
+        let coarse_kept_texture = FakeTexture::made(64);
+        let coarse_live_texture = FakeTexture::made(96);
+        let fine_texture = FakeTexture::made(128);
+
+        keep(&mut store, coarse_kept, &coarse_kept_texture, 10);
+        enter(&mut store, coarse_live, &coarse_live_texture, 11);
+        assert_eq!(store.kept_bytes, 64);
+
+        enter(&mut store, fine, &fine_texture, 12);
+
+        assert!(!store.by_name.contains_key(&coarse_kept));
+        assert!(store.by_name.contains_key(&coarse_live));
+        assert!(store.by_name.contains_key(&fine));
+        assert_eq!(store.kept_bytes, 0);
+        assert!(store.kept.is_empty());
+        assert_eq!(store.going.back().map(|&(_, frame, bytes)| (frame, bytes)), Some((12, 64)));
+        assert!(store.by_content.has_finer(coarse_live));
+        assert!(!store.by_content.has_finer(fine));
+    }
+
+    #[test]
+    fn releasing_coarser_after_finer_exists_never_keeps_it() {
+        let mut store = Store::<FakeTexture>::default();
+        let fine = name(3, 7, 2);
+        let coarse = name(3, 7, 6);
+        let fine_texture = FakeTexture::made(128);
+        let coarse_texture = FakeTexture::made(64);
+
+        keep(&mut store, fine, &fine_texture, 20);
+        enter(&mut store, coarse, &coarse_texture, 21);
+        release(&mut store, coarse, &coarse_texture, 22);
+
+        assert!(!store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 128);
+        assert_eq!(store.kept.len(), 1);
+        assert_eq!(store.going.back().map(|&(_, frame, bytes)| (frame, bytes)), Some((22, 64)));
+        assert!(store.by_content.has_finer(coarse));
+        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap().as_slice(), &[2]);
+    }
+
+    #[test]
+    fn superseding_leaving_coarser_does_not_double_count_retirement() {
+        let mut store = Store::<FakeTexture>::default();
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::leaving(64);
+        let fine_texture = FakeTexture::made(128);
+
+        keep(&mut store, coarse, &coarse_texture, 30);
+        enter(&mut store, fine, &fine_texture, 31);
+
+        assert!(!store.by_name.contains_key(&coarse));
+        assert_eq!(store.kept_bytes, 0);
+        assert!(store.going.is_empty());
+    }
+
+    #[test]
+    fn with_room_to_spare_a_coarse_first_restream_finds_the_kept_coarse_set() {
+        let mut store = roomy();
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let fine_texture = FakeTexture::made(1024);
+
+        keep(&mut store, coarse, &coarse_texture, 10);
+        // The handle moves to the finer set, then lets it go.
+        keep(&mut store, fine, &fine_texture, 11);
+
+        assert_eq!(store.kept.len(), 2);
+        assert_eq!(store.kept_bytes, 64 + 1024);
+        // Streamed in again coarse first: a kept hit, as on main.
+        assert!(store.find(coarse, &[0; 14], 0).is_some_and(|(t, _)| t.same(&coarse_texture)));
+        assert_consistent(&store);
+        // The coarser set let go again with the finer one kept: kept too.
+        release(&mut store, coarse, &coarse_texture, 12);
+        assert_eq!(store.kept.len(), 2);
+    }
+
+    #[test]
+    fn an_unmade_finer_set_retires_no_coarser_one() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let fine_texture = FakeTexture::unmade();
+
+        // Finer entered after the coarser one was kept.
+        let mut store = Store::<FakeTexture>::default();
+        keep(&mut store, coarse, &coarse_texture, 10);
+        enter(&mut store, fine, &fine_texture, 11);
+        assert!(store.by_name.contains_key(&coarse));
+        release(&mut store, fine, &fine_texture, 12);
+        assert!(!store.by_name.contains_key(&fine));
+        assert!(store.find(coarse, &[0; 14], 0).is_some());
+
+        // Coarser let go while the unmade finer one is shown.
+        let mut store = Store::<FakeTexture>::default();
+        enter(&mut store, fine, &fine_texture, 20);
+        keep(&mut store, coarse, &coarse_texture, 21);
+        assert_eq!(store.kept_bytes, 64);
+        release(&mut store, fine, &fine_texture, 22);
+        assert!(store.find(coarse, &[0; 14], 0).is_some());
+    }
+
+    #[test]
+    fn a_finer_set_of_another_description_retires_no_coarser_one() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let fine_texture = FakeTexture::made(1024);
+
+        // Finer entered (and kept) after the coarser one was kept.
+        let mut store = Store::<FakeTexture>::default();
+        keep(&mut store, coarse, &coarse_texture, 10);
+        enter_with_key(&mut store, fine, [1; 14], &fine_texture, 11);
+        assert!(store.by_name.contains_key(&coarse));
+        release(&mut store, fine, &fine_texture, 12);
+        assert_eq!(store.kept.len(), 2);
+
+        // Coarser let go while the finer one of another description is shown.
+        let mut store = Store::<FakeTexture>::default();
+        enter_with_key(&mut store, fine, [1; 14], &fine_texture, 20);
+        keep(&mut store, coarse, &coarse_texture, 21);
+        assert_eq!(store.kept_bytes, 64);
+        assert!(store.find(coarse, &[0; 14], 0).is_some());
+    }
+
+    #[test]
+    fn a_kept_set_shown_again_and_let_go_is_kept_again_beside_its_siblings() {
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let coarse_texture = FakeTexture::made(64);
+        let fine_texture = FakeTexture::made(1024);
+
+        let mut store = roomy();
+        keep(&mut store, coarse, &coarse_texture, 10);
+        keep(&mut store, fine, &fine_texture, 11);
+        let (found, _) = store.find(fine, &[0; 14], 0).expect("kept");
+        assert_consistent(&store);
+        assert_eq!(store.kept.len(), 1);
+        release(&mut store, fine, &found, 12);
+        assert_eq!(store.kept.len(), 2);
+        assert_eq!(store.by_content.0.get(&(3, 7)).map(Vec::len), Some(2));
+
+        // Short of room: kept again, and the coarser sibling makes way.
+        let mut store = roomy();
+        keep(&mut store, coarse, &coarse_texture, 20);
+        keep(&mut store, fine, &fine_texture, 21);
+        let (found, _) = store.find(fine, &[0; 14], 0).expect("kept");
+        store.limit = 0;
+        release(&mut store, fine, &found, 22);
+        assert!(!store.by_name.contains_key(&coarse));
+        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap(), &[2]);
     }
 
     #[test]
