@@ -31,6 +31,29 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
   background CPU contention (subagents/measurements), not thermals (CPU boosts 139-148%) and not a
   RAM leak (pools/modified list clean, ~11.5 GB free when idle).
 
+## VODKA 0.9.0 comparison (2026-12-22)
+
+Same completed-game save and settings, 2560x1440, matched draws (~3% apart). Ledger entry
+`2026-12-22 vodka 0.9.0 vs shadder savant` (`shadder-ledger.md:274-280`).
+
+| build | fps median | prep | draws | hitches |
+|---|---|---|---|---|
+| Shadder Savant installed exe (`CC77F37E`, older revision) | 24.45 both legs | 13.7 / 13.55 ms | 7830 / 7636 | 210 / 198 |
+| vodka 0.9.0 (`815B6AB5`) | 21.25 (min 15.6, max 24.3) | 15.2 ms | 7778 | 229 |
+
+Read: ~15% higher median fps and ~10% lower prep for us with draws matched; hitches are similar and
+noisy. Caveats: the installed exe is an older revision than the source tree (version skew above),
+vodka has one clean sample (its cold first run was 20.6 median - a lower bound), and the run-to-run
+spread is +/-3-4 fps. Two-way idea lists (what vodka has that we lack and vice versa) are in
+`state/proposals/vodka-vs-us.md`.
+
+Environment notes for that session: the completed-game save (profile GUID ends `7952987a`) was
+installed at `data\7952987A\saves\0009000000000001` (the earlier slot was empty and backed up); no
+VSS shadow copies existed, so the deleted saves were unrecoverable. DLSS/FSR DLLs were restored from
+the Larp install (`Documents\Larp\bin` -> `shadder-run\dlss|fsr`). vodka 0.9.0 refuses the pre-0.9.0
+replacement shader set (245 files: its 8-bit tile layout vs vodka's 9-bit), so that set is passed
+only to our engine.
+
 ## What changed (recent commits, branch `feat/stream-budget-cap`)
 
 | commit | change | evidence / status |
@@ -61,9 +84,12 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
 | `c49711e` | WDDM residency priorities beside our async paging (`residency_priority.rs`: `ID3D12Device1::SetResidencyPriority` tiering, texture-flag classification, set_resource/set_heap/set_pageable, counters, capability latch); `LARP_RESIDENCY_PRIORITY`, default off, `auto` follows the 10 GiB line | port from larp-more-better; our `residency.rs` paging stays intact (only a gated `tag_resource` call); honest red: the first red run was a compile error (stub referenced a non-dependency), a post-hoc mutation (`decide -> todo!()`) gave a genuine red (2 failed / 3 passed), restored 5/5; suite 610 passed, lead re-verified |
 | `a1f18bb` | RT `record_jobs` scratch reuse (`rt/scratch.rs`: per-thread reuse of the six list vectors, taken at `rt.rs:3523` and returned on every exit path `3968`/`3987`/`4064`); `LARP_RT_RECORD_SCRATCH`, default off | port from larp-more-better (upstream defaults on); red: `on_keeps_capacity_but_no_contents` failed against a stub (3 passed / 1 failed), green after; suite 610 passed, lead re-verified; `async_blas` blocked (our tree has no `t4.rs`/`nvapi.rs`) |
 | `11da6e8` | validator Linux fallback: the Win32 loader import, `Guid`, both GUID consts and `CreateInstance` are `#[cfg(windows)]`; elsewhere `load()` returns an error saying dxil.dll validation requires Windows | port; red first: a portability test asserting the cfg structure failed before and passes after (a cross-target compile check is not possible here - only the MSVC target is installed); not ported: upstream's `build.rs` source-digest, which flips `sources()` from contents to names (`shader_cache.rs:303` hashes whatever it returns) and would stop a source edit from invalidating the cache; shader suite 189 passed |
-| `c3e0a2d` | const-assumption API (`ConstKind`, `ConstAssumption` with `same_location`, `ConstAssumptions` recorded during lowering, thread-local scope `active`/`lookup`/`cbv_value`/`ud_value`, factored `with_scope`, `translate_with_const_assumptions`) in `emit/const_fold.rs` | port from larp-more-better, adapted: our `new()` drops a location seen with conflicting values (order-independent) and `record()` invalidates on change - a deliberate deviation from upstream's plain sort+dedup; red: the invalidation test failed at `const_fold.rs:184` (left `Some(23)`, expected `None`); green 5/5; suite 194 passed, lead re-verified; nothing consumes it yet - the `lower.rs` wiring points are the remaining work |
+| `c3e0a2d` | const-assumption API (`ConstKind`, `ConstAssumption` with `same_location`, `ConstAssumptions` recorded during lowering, thread-local scope `active`/`lookup`/`cbv_value`/`ud_value`, factored `with_scope`, `translate_with_const_assumptions`) in `emit/const_fold.rs` | port from larp-more-better, adapted: our `new()` drops a location seen with conflicting values (order-independent) and `record()` invalidates on change - a deliberate deviation from upstream's plain sort+dedup; red: the invalidation test failed at `const_fold.rs:184` (left `Some(23)`, expected `None`); green 5/5; suite 194 passed, lead re-verified; consumed by lowering in `4a95663` |
 | `69863de` | ask-join cost model instead of the fixed 8 MiB gap: `floor(call / (walk + found*written))` from a decayed-least-squares fit on real `GetWriteWatch` askings (`call + walk*pages + found*found_pages`), capped at 8 MiB so it can only shorten (`watch.rs:567-805`); sampling only under `LARP_ASK_JOIN_COST=1`, the default path takes no clock and keeps the fixed gap (`watch.rs:1031`, `1055-1058`); grouping extracted to a pure `ask_groups(pieces, gap)` (`:810-831`, used at `:879`) | idea from JustCity (PortWatch); red: `the_model_shortens_the_fixed_gap_once_warm` fails when `Model::gap` is forced back to the fixed gap; `a_joined_asking_sees_the_same_pages_as_separate_ones` (real 130-page MEM_WRITE_WATCH allocation) proves the join is semantically identical; suite 623 passed, lead re-verified; in-game A/B pending (prep ms + p99 from the 'write watch: ask ahead' zone, pages walked, no stale refreshes) |
 | `db35a5b` | GPU upload slab suballocator (`rt/upload_slab.rs`, adapted from vodka's `directslab`; `ALIGN 1536`, 4 MiB slabs, coalescing free runs, bump-then-first-fit ranges, oldest-first pool with a fence-gated retire queue and empty-slab drop); wired in `rt.rs`: `UploadLease` retires at `started()+1`, `keep_lease` holds a list's slice until reset; `LARP_RT_UPLOAD_SUBALLOC`, default off (when off the old append-only path behaves exactly as before) | idea from vodka (PortWatch); red: 6 tests against a stubbed API (0 passed / 6 failed), green 6/6; suite 623 passed, lead re-verified; in-game must show unchanged TABLES rebuilds, prep not regressing, and 4 MiB slabs plateauing instead of recurring 2 MiB ones with `LARP_NOTE_BUFFERS=1` |
+| `5aade71` | persistent-TLAS slot decision layer behind `LARP_PTLAS` (`rt/ptlas.rs`, port of upstream `rt/ptlas.rs`: flag constants, the `INSTANCES_PTLAS` HLSL, `LARP_PTLAS_REBUILD_EVERY`, the Slot/Resident/SizeBudget/Decision state machine, the slot table with recording rollback, counters); strictly default off | red: 7 of 8 ported tests failed against stubs; green 8 passed; suite 631 passed (lead re-verified); **inert** - `build_inert_blas`, the two hardware tests and the build-path wiring are deferred, so the module carries `allow(dead_code)`; no in-game claim |
+| `4849366` | `TV_GenerateTiles` patch narrowed from 2 merged hunks (30 words) to upstream's 8 exact hunks (14 entries), keyed by the same `(len, fnv)` input identity; the upstream generic `tile_alloc` post-pass is a safety net with no measured win here - it matches 0 of 1035 corpus programs on our tree and porting it needs files outside `emit/` (documented follow-up) | red-first pin at `emit/by_hash.rs:667-710` (red: 30 written vs 14 expected); green, suite 196 passed |
+| `4a95663` | const-assumption API wired into lowering, sites 1-3: `ud_value` -> `user_folded` (`lower.rs:5062`, used at the root-constant reads `:4945`/`:16242`); `active()` + `cbv_value` -> `folded_constants` (`:9338`, `cbv_value` `:9372`) wrapping the merged smem (`:9322`); site 4 (`retries_after`) is structurally inapplicable because our `Stop::Retry(Value, Why)` carries no next list | red: `no constant assumption was used in 41 shaders with root constants` with the fold forced off; green with it on; corpus timing **NO measurable effect** - 139.8 s before (loaded machine) vs 48.1 and 62.1 s after, every stage scaled together including stages this cannot touch; kept as a correct, upstream-faithful, zero-cost consumer of the API; **no win claimed**; suite 196 passed |
 
 ## Upstream adoption (larp-more-better v0.8.1)
 
@@ -92,8 +118,8 @@ licence is unchanged: both trees are GPL-3.0-or-later (`Cargo.toml:9`, `LICENSE`
   query the host when off (`port-wddm-residency.md`).
 - **RT record-jobs scratch reuse** (`a1f18bb`): per-thread reuse of the six list vectors in
   `record_jobs`. `LARP_RT_RECORD_SCRATCH` is default OFF in our port (upstream defaults on); the
-  remaining RT candidates (`ptlas`, `opt`) are ranked next, `async_blas` is blocked without
-  `t4.rs`/`nvapi.rs`.
+  `ptlas` decision layer has since landed behind `LARP_PTLAS` (`5aade71`, inert until wired), `opt`
+  is the remaining RT candidate, and `async_blas` is blocked without `t4.rs`/`nvapi.rs`.
 - **Validator Linux fallback** (`11da6e8`): the Win32 loader import, `Guid`, both GUID constants and
   `CreateInstance` are `#[cfg(windows)]`, so other targets build and `load()` returns a clear error
   saying dxil.dll validation requires Windows. Upstream's `build.rs` source-digest was not copied:
@@ -101,8 +127,9 @@ licence is unchanged: both trees are GPL-3.0-or-later (`Cargo.toml:9`, `LICENSE`
   editing a source would stop invalidating the cache.
 - **Const-assumption API** (`c3e0a2d`): `ConstKind`/`ConstAssumption`/`ConstAssumptions`, a
   thread-local scope and `translate_with_const_assumptions`, adapted so `new()` drops a location
-  seen with conflicting values (order-independent) and `record()` invalidates on change. Nothing
-  consumes it yet - the `lower.rs` wiring is the remaining work (`impl-const-assumption.md`).
+  seen with conflicting values (order-independent) and `record()` invalidates on change. Lowering
+  now consumes it (`4a95663`, sites 1-3; site 4 is structurally inapplicable) with no measurable
+  timing effect (`impl-const-assumption.md`, `impl-const-wiring.md`).
 
 **Our own, not upstream:** the lazy wave-uniform build in interval-scan loops (`6a46293`) is a local
 optimisation, not a port; the ask-join cost model (`69863de`, idea from JustCity) and the upload slab
@@ -199,6 +226,9 @@ moved both ways and stay inside the run-to-run spread.
   `MpmcPriorityPop` stays native for now, the other primitives need measurement; first step is
   counter-only detours on `CriticalSectionLock`/`CriticalSectionLockFast` that call the original,
   because kestrel cites hotness but no measured speedup (`survey-sync-recomp.md:150-170`).
+- **Persistent-TLAS decision layer** (`5aade71`): inert - `LARP_PTLAS` is default off and the
+  build-path wiring, `build_inert_blas` and the two hardware tests are deferred (`allow(dead_code)`
+  in `rt/ptlas.rs`). No in-game claim until it is wired.
 
 ## Struggles (honest list)
 
