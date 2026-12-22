@@ -2188,6 +2188,7 @@ impl<T: StoreTexture> Store<T> {
                     // No `deferred` here: the texture drops under the MIPS
                     // lock as `drop_named`'s does (the lock is released before
                     // anything is destroyed, `crate::host::retire`).
+                    add(COARSER_RETIRED, 1);
                 }
                 false
             });
@@ -2225,6 +2226,7 @@ impl<T: StoreTexture> Store<T> {
                 if !removed.hosted.leaving() {
                     self.going.push_back((crate::host::started(), frame, bytes));
                 }
+                add(COARSER_RETIRED, 1);
             }
             return;
         }
@@ -3869,7 +3871,8 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+const COARSER_RETIRED: usize = 55;
+const COUNTS: usize = 56;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3982,9 +3985,10 @@ pub(crate) fn line(frames: f64) {
             tracing::debug!(
                 "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
-                 MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
-                 (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
-                 compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
+                 MB), kept ones replaced by a new texture of their name {:.2}, coarser kept ones retired for a finer \
+                 set of their source {:.2}, new textures of a name shown elsewhere (not indexed) {:.2}; the check: \
+                 pieces compared {:.1}, different {:.2} (expected 0), with nothing to compare {:.1}; now {kept} kept \
+                 textures, {:.1} MB, {} shown; the card: {card}",
                 c[FROM_SHOWN],
                 c[FROM_KEPT],
                 c[NOT_FOUND],
@@ -3994,6 +3998,7 @@ pub(crate) fn line(frames: f64) {
                 c[DROPPED],
                 mb(DROPPED_BYTES),
                 c[SUPERSEDED],
+                c[COARSER_RETIRED],
                 c[NOT_INDEXED],
                 c[CHECK_COMPARED],
                 c[CHECK_DIFFERENT],
@@ -4679,5 +4684,173 @@ mod store_content_tests {
         assert_consistent(&store);
         assert!(store.remove_entry(name(4, 1, 0)).is_some_and(|s| s.hosted.unmade()));
         assert_consistent(&store);
+    }
+
+    /// A seeded mix of enters, releases, finds and drops (the oldest, as a
+    /// trim does, and any kept one, as `compact` does through `drop_kept`)
+    /// over a few sources and first levels, made and unmade, two
+    /// descriptions, with and without room: the index stays exact.
+    #[test]
+    fn random_operations_keep_the_index_in_step_with_the_store() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for limit in [0, 4096, u64::MAX] {
+            let mut store = Store::<FakeTexture> { limit, ..Store::default() };
+            let mut shown: Vec<(Name, FakeTexture)> = Vec::new();
+            for frame in 0..3000u64 {
+                let n = name(next(3) as u32, 0, next(5) as u32);
+                let key = [next(2) as u32; 14];
+                match next(6) {
+                    0 | 1 => {
+                        let texture = if next(6) == 0 {
+                            FakeTexture::unmade()
+                        } else {
+                            FakeTexture::made(1 + next(512) as u64)
+                        };
+                        if store.enter_at(n, key, &texture, None, frame) {
+                            shown.push((n, texture));
+                        }
+                    }
+                    2 if !shown.is_empty() => {
+                        let (n, texture) = shown.swap_remove(next(shown.len()));
+                        store.release_at(n, &texture, frame, |_| {});
+                    }
+                    3 => {
+                        if let Some((texture, _)) = store.find(n, &key, 0) {
+                            shown.push((n, texture));
+                        }
+                    }
+                    4 => {
+                        store.drop_oldest(frame);
+                    }
+                    _ if !store.kept.is_empty() => {
+                        let since = *store.kept.keys().nth(next(store.kept.len())).unwrap();
+                        let kept = store.kept.remove(&since).unwrap();
+                        assert!(store.drop_named(frame, kept).is_some());
+                    }
+                    _ => {}
+                }
+                assert_consistent(&store);
+                store.going.clear();
+            }
+        }
+    }
+
+    fn seed_store(unrelated: u32, variants: u32) -> Store<FakeTexture> {
+        let mut store = Store::<FakeTexture>::default();
+        let mut since = 0u64;
+        let mut seed = |store: &mut Store<FakeTexture>, name: Name| {
+            since += 1;
+            store.insert_entry(
+                name,
+                Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, hashes: None },
+            );
+            store.kept.insert(since, name);
+            store.kept_bytes += 1;
+        };
+        for path in 1000..(1000 + unrelated) {
+            seed(&mut store, name(path, 0, 0));
+        }
+        for first in 1..=variants {
+            seed(&mut store, name(1, 0, first));
+        }
+        // The target both drops below are given. Upstream's benchmark omits
+        // it, so its indexed path returns at once and its assertions on
+        // `deferred` could never hold (it is `#[ignore]`d there).
+        seed(&mut store, name(1, 0, 0));
+        store
+    }
+
+    // Equivalent linear lookup baseline: scan every stored texture, collect
+    // matching coarser variants, then retire them and update the source index.
+    // Test-only: the store has no coarser-variant retirement on its own, so
+    // the benchmark below compares two implementations of the policy.
+    fn drop_coarser_scan(store: &mut Store<FakeTexture>, name: Name, frame: u64) {
+        let candidates: Vec<_> = store
+            .by_name
+            .iter()
+            .filter_map(|(&candidate, stored)| {
+                (candidate.path == name.path
+                    && candidate.index == name.index
+                    && candidate.first > name.first
+                    && stored.users == 0)
+                    .then_some(candidate)
+            })
+            .collect();
+        for candidate in candidates {
+            if let Some(removed) = store.by_name.remove(&candidate) {
+                store.kept.remove(&removed.since);
+                store.kept_bytes = store.kept_bytes.saturating_sub(removed.bytes);
+                if !removed.hosted.leaving() {
+                    store.going.push_back((crate::host::started(), frame, removed.bytes));
+                }
+                add(SUPERSEDED, 1);
+            }
+        }
+        store.by_content.0.remove(&(name.path, name.index));
+    }
+
+    /// Microbenchmark only; run with `cargo test --release -p larp-gpu --lib mips::store_content_tests::indexed_drop_scales_with_variant_count_not_total_store_size -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "microbenchmark; not a timing-sensitive CI test"]
+    fn indexed_drop_scales_with_variant_count_not_total_store_size() {
+        use std::time::{Duration, Instant};
+
+        fn median(samples: &mut [Duration]) -> Duration {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        const UNRELATED: u32 = 10_000;
+        const VARIANTS: u32 = 16;
+        const RUNS: usize = 7;
+        let target = name(1, 0, 0);
+        let mut scan_samples = Vec::with_capacity(RUNS);
+        let mut indexed_samples = Vec::with_capacity(RUNS);
+
+        for _ in 0..RUNS {
+            let mut store = seed_store(UNRELATED, VARIANTS);
+            let start = Instant::now();
+            drop_coarser_scan(&mut store, target, 100);
+            scan_samples.push(start.elapsed());
+            assert_eq!(store.kept_bytes, u64::from(UNRELATED) + 1);
+            assert_eq!(store.by_name.len(), UNRELATED as usize + 1);
+            assert_eq!(store.going.len(), VARIANTS as usize);
+            assert!(!store.by_content.0.contains_key(&(1, 0)));
+
+            let mut store = seed_store(UNRELATED, VARIANTS);
+            let start = Instant::now();
+            store.drop_coarser_kept(target, 100);
+            indexed_samples.push(start.elapsed());
+            assert_eq!(store.kept_bytes, u64::from(UNRELATED) + 1);
+            assert_eq!(store.by_name.len(), UNRELATED as usize + 1);
+            assert_eq!(store.going.len(), VARIANTS as usize);
+            // The target itself stays: only coarser levels of its source go.
+            assert_eq!(store.by_content.0.get(&(1, 0)).map(Vec::as_slice), Some(&[0][..]));
+        }
+
+        let scan = median(&mut scan_samples);
+        let indexed = median(&mut indexed_samples);
+        eprintln!(
+            "coarser mip drop: linear scan {scan:?}, indexed in-place {indexed:?}, speedup {:.2}x ({UNRELATED} unrelated entries, {VARIANTS} variants, {RUNS} runs)",
+            scan.as_secs_f64() / indexed.as_secs_f64(),
+        );
+    }
+
+    /// The counter is appended after ours (index 55, `COUNTS` 56): upstream's
+    /// index 44 is `EARLY_MADE` here (the port plan, section 4.6). Reads it, so
+    /// a counter added without its room - or upstream's number copied - fails.
+    #[test]
+    fn the_coarser_retired_counter_has_room_after_the_last_one() {
+        assert_eq!(COARSER_RETIRED, LANDING_US + 1);
+        assert_eq!(COUNTS, COARSER_RETIRED + 1);
+        // Compiles and reads only if `FRAME` is sized past it.
+        assert_eq!(FRAME.len(), COUNTS);
+        let _ = FRAME[COARSER_RETIRED].load(Relaxed);
     }
 }
