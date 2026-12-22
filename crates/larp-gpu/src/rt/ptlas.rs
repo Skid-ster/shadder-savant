@@ -3,11 +3,12 @@
 //! Ported from upstream `rt/ptlas.rs` (v0.8.1). The pure state machine, env
 //! parsing, slot table and counters live here behind the strictly default-OFF
 //! `LARP_PTLAS` switch, and [`plan`] is what our `rt.rs` build path consumes
-//! (through `rt::ptlas_build`, tested without a device). Activation still needs a
+//! (through `rt::ptlas_build`, tested without a device). Activation needs a
 //! layer-owned inert stand-in BLAS ([`can_activate`]) so no instance can become
-//! inactive across an in-place `PERFORM_UPDATE`: `build_inert_blas`, the
-//! `INSTANCES_PTLAS` swap in the instance pass and the hardware tests are
-//! device-only and stay deferred (see `wire-ptlas.md`).
+//! inactive across an in-place `PERFORM_UPDATE`: [`build_inert_blas`] builds it
+//! with real D3D12 calls once, and a device that rejects it leaves activation
+//! failing closed. The `INSTANCES_PTLAS` swap in the instance pass and the
+//! hardware tests stay deferred (see `wire-ptlas.md`).
 //!
 //! `scarlett.exe` creates and rebuilds its 4 per-partition TLASes from scratch every frame
 //! (`scene=0, partitions 0..3`, zero `ALLOW_UPDATE`), reusing the same guest destination VAs
@@ -32,6 +33,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
+use windows::core::Interface;
 
 pub(super) const ALLOW_UPDATE: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
@@ -115,6 +118,141 @@ void main(uint3 id : SV_DispatchThreadID) {
 #[inline]
 pub(super) fn can_activate(is_enabled: bool, inert_blas_gpu: Option<u64>) -> bool {
     is_enabled && inert_blas_gpu.is_some_and(|gpu| gpu != 0)
+}
+
+/// The device's answer to an inert stand-in BLAS build, without the resource: pure, so the
+/// activation decision is testable with a mocked answer and no hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InertAnswer {
+    /// Built, at this GPU VA.
+    Built(u64),
+    /// Rejected, for this reason (logged by [`inert_gpu`]).
+    Rejected(&'static str),
+}
+
+/// The GPU VA activation takes from the device's answer: the stand-in BLAS's address when it
+/// was built at a non-null one, else `None` (the reason is logged) so [`can_activate`] fails
+/// closed and the build path stays an ordinary full build.
+pub(super) fn inert_gpu(answer: InertAnswer) -> Option<u64> {
+    match answer {
+        InertAnswer::Built(gpu) if gpu != 0 => Some(gpu),
+        InertAnswer::Built(gpu) => {
+            tracing::warn!(
+                gpu,
+                "host ray tracing: the PTLAS inert stand-in BLAS has a null GPU address; LARP_PTLAS cannot activate"
+            );
+            None
+        }
+        InertAnswer::Rejected(why) => {
+            tracing::warn!(
+                why,
+                "host ray tracing: the device rejected the PTLAS inert stand-in BLAS; LARP_PTLAS cannot activate"
+            );
+            None
+        }
+    }
+}
+
+/// A layer-owned inert stand-in BLAS build's outcome: the device's answer (pure, so activation
+/// is testable with a mocked one) and the resource to keep alive when it was built.
+pub(super) struct InertBuild {
+    /// What the device answered.
+    pub(super) answer: InertAnswer,
+    /// The stand-in BLAS, `Some` exactly when `answer` is [`InertAnswer::Built`].
+    pub(super) resource: Option<ID3D12Resource>,
+}
+
+/// Builds the layer-owned inert stand-in BLAS with real D3D12 calls: one triangle whose first
+/// vertex component is NaN, which DXR treats as an inactive primitive. The caller keeps it
+/// alive for the process lifetime so PTLAS instances can swap between real BLASes and this
+/// stand-in under `PERFORM_UPDATE` without ever writing a null address. Every failure is an
+/// [`InertAnswer::Rejected`] with its reason, so the caller logs it through [`inert_gpu`] and
+/// activation fails closed instead of failing the whole ray-tracing set-up.
+pub(super) fn build_inert_blas(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+) -> InertBuild {
+    fn rejected(why: &'static str) -> InertBuild {
+        InertBuild { answer: InertAnswer::Rejected(why), resource: None }
+    }
+    let Some((verts, vptr)) = host.upload_buffer(crate::hostmem::Pool::RayTracing, 36) else {
+        return rejected("no upload buffer for the stand-in triangle");
+    };
+    let nan_tri: [f32; 9] = [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // SAFETY: 36 bytes mapped in `verts`.
+    unsafe { std::ptr::copy_nonoverlapping(nan_tri.as_ptr().cast::<u8>(), vptr, 36) };
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                VertexCount: 3,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    // SAFETY: `verts` is live through the build's completion.
+                    StartAddress: unsafe { verts.GetGPUVirtualAddress() },
+                    StrideInBytes: 12,
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: &geometry,
+        },
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: `geometry` lives through the prebuild query.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    if info.ResultDataMaxSizeInBytes == 0 {
+        return rejected("the device reported no room for the stand-in BLAS");
+    }
+    let Some(structure) = super::buffer(
+        info.ResultDataMaxSizeInBytes,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        "ray tracing PTLAS inert stand-in BLAS",
+    ) else {
+        return rejected("no structure buffer for the stand-in BLAS");
+    };
+    let Some(scratch) = super::buffer(
+        info.ScratchDataSizeInBytes.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing PTLAS inert stand-in scratch",
+    ) else {
+        return rejected("no scratch buffer for the stand-in BLAS");
+    };
+    crate::host::name(&structure, || "host ray tracing: PTLAS inert stand-in BLAS".into());
+    let Ok(list) = host.new_list() else {
+        return rejected("no command list for the stand-in BLAS");
+    };
+    let Ok(l4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+        return rejected("the command list is not a graphics command list 4");
+    };
+    list.note_gpu_work();
+    // SAFETY: an open list of ours and live buffers held by the list until `host.execute`.
+    // The list holds only this build, run on its own, so it needs no barrier against others
+    // (as `make_empty`'s).
+    let gpu = unsafe {
+        let gpu = structure.GetGPUVirtualAddress();
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: gpu,
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+        };
+        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        gpu
+    };
+    list.keep(&verts);
+    list.keep(&scratch);
+    list.close();
+    host.execute(&[&list]);
+    InertBuild { answer: InertAnswer::Built(gpu), resource: Some(structure) }
 }
 
 /// Pure CPU mirror of [`INSTANCES_PTLAS`] word-3 translation for unit tests.

@@ -109,6 +109,7 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod opt;
 mod ptlas;
 mod scratch;
 mod upload_slab;
@@ -177,6 +178,10 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// The layer-owned inert stand-in BLAS (resource and GPU VA) and its GPU VA for PTLAS,
+    /// when `LARP_PTLAS=1` and the device built it; `None` fails activation closed
+    /// ([`ptlas::can_activate`]).
+    ptlas_inert_blas: Option<(ID3D12Resource, u64)>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -298,12 +303,24 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
+    // Persistent TLAS (`LARP_PTLAS=1`, strictly default-OFF): its in-place updates need a
+    // layer-owned inert stand-in BLAS, built here once and kept for the process lifetime.
+    // A device that rejects it leaves `None`, and the decision layer fails closed.
+    let ptlas_inert_blas = if ptlas::enabled() {
+        let built = ptlas::build_inert_blas(host, &device);
+        ptlas::inert_gpu(built.answer)
+            .zip(built.resource)
+            .map(|(gpu, resource)| (resource, gpu))
+    } else {
+        None
+    };
     Some(Ready {
         device,
         decode,
         positions,
         empty,
         empty_gpu,
+        ptlas_inert_blas,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -2024,6 +2041,11 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
+    // A standing structure at the same address and size: reuse its buffer and span
+    // (`LARP_OPT_RT_KEPT_PLACE`), avoiding a duplicate span reservation.
+    if let Some((resource, span)) = opt::kept_place(dest, need) {
+        return Some(Placement::Block(resource, span));
+    }
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
@@ -2357,6 +2379,9 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    if opt::said_here(opt::SAID_BOUND, hash) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2381,7 +2406,7 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
-    } else {
+    } else if !opt::said_here(opt::SAID_UNBUILT, hash) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -3007,8 +3032,11 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    if !opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        opt::prebuild_asked(&job.info);
+    }
 }
 
 thread_local! {
@@ -3062,8 +3090,12 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    // The whole 24-byte header in one read (`LARP_OPT_RT_ONE_READ`), else a read a field.
+    let _window = opt::window(at, 24);
+    let r32 = |at: u64| opt::windowed::<u32>(at).or_else(|| read::<u32>(at));
+    let r64 = |at: u64| opt::windowed::<u64>(at).or_else(|| read::<u64>(at));
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
+        (r32(at), r32(at + 4), r32(at + 8), r32(at + 12), r64(at + 16))
     else {
         return Err(Refusal::Unreadable);
     };
@@ -3102,8 +3134,10 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+    // The whole 56-byte description in one read (`LARP_OPT_RT_ONE_READ`), else a read a field.
+    let _window = opt::window(g, 56);
+    let r = |at: u64| opt::windowed::<u32>(at).or_else(|| read::<u32>(at)).ok_or(Refusal::Unreadable);
+    let r64 = |at: u64| opt::windowed::<u64>(at).or_else(|| read::<u64>(at)).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
         return Err(Refusal::Procedural);
     }
@@ -3323,8 +3357,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        if !opt::prebuild_known(&inputs, &geometries, &mut info) {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            opt::prebuild_asked(&info);
+        }
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3650,11 +3687,11 @@ mod indexed_table_tests {
     }
 }
 
-/// The layer-owned inert stand-in BLAS's GPU VA, if one was built. `ptlas::build_inert_blas`
-/// needs a D3D12 device and is hardware-only, still deferred (see `rt/ptlas.rs`), so no path
-/// has one yet: the persistent-TLAS decision layer is wired but cannot activate.
-fn ptlas_inert_blas_gpu() -> Option<u64> {
-    None
+/// The layer-owned inert stand-in BLAS's GPU VA, if the device built one at `Ready` (see
+/// [`ptlas::build_inert_blas`]). Without it an in-place `PERFORM_UPDATE` cannot run, since
+/// an instance could become inactive: the decision layer fails closed.
+fn ptlas_inert_blas_gpu(ready: &Ready) -> Option<u64> {
+    ready.ptlas_inert_blas.as_ref().map(|(_, gpu)| *gpu)
 }
 
 /// The persistent-TLAS plan for one top-level full build (`LARP_PTLAS=1`, strictly
@@ -3914,14 +3951,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // so no instance can become inactive across an in-place update.
             let mut ptlas_plan = None;
             if job.top && !update {
-                let inert = ptlas_inert_blas_gpu();
+                let inert = ptlas_inert_blas_gpu(ready);
                 if ptlas::can_activate(ptlas::enabled(), inert) {
                     // The sizes an ALLOW_UPDATE build asks for, which the ordinary prebuild
                     // (without ALLOW_UPDATE) does not report.
                     let sized = host_inputs(true, flags | ptlas::ALLOW_UPDATE, job.count, &[], if job.count > 0 { ready.empty_gpu } else { 0 });
                     let mut allow = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-                    // SAFETY: inputs whose description lives through the call; D3D12 reads no address.
-                    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&sized, &mut allow) };
+                    if !opt::prebuild_known(&sized, &[], &mut allow) {
+                        // SAFETY: inputs whose description lives through the call; D3D12 reads no address.
+                        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&sized, &mut allow) };
+                        opt::prebuild_asked(&allow);
+                    }
                     let plan = ptlas_build(
                         ptlas::enabled(),
                         inert,
@@ -4527,6 +4567,47 @@ mod ptlas_build_tests {
         assert_eq!(fallback.decision, ptlas::Decision::FallbackNormalFull);
         assert_eq!(fallback.flags & (ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE), 0);
         assert_eq!(fallback.updates_since_rebuild, None);
+    }
+
+    #[test]
+    fn a_mocked_device_answer_gates_the_ptlas_plan() {
+        use ptlas::InertAnswer;
+        const COUNT: u32 = 2829;
+        const RAW: u32 = 0x4; // PREFER_FAST_TRACE, no ALLOW_UPDATE
+        const EVERY: u32 = 30;
+        let gpu = 0x1_0000_0000;
+        let slot = ptlas::Slot {
+            num_descs: COUNT,
+            base_flags: RAW | ptlas::ALLOW_UPDATE,
+            gpu,
+            updates_since_rebuild: 0,
+            record_id: 0,
+        };
+        let resident = resident(gpu);
+
+        // The device built the stand-in BLAS: activation takes its VA and the resident
+        // slot's next build is an in-place PERFORM_UPDATE.
+        let built = ptlas::inert_gpu(InertAnswer::Built(0xDEAD_0000));
+        assert_eq!(built, Some(0xDEAD_0000));
+        assert!(ptlas::can_activate(true, built));
+        let plan = ptlas_build(true, built, Some(slot), Some(resident), COUNT, RAW, sizes(), EVERY)
+            .expect("PTLAS active");
+        assert_eq!(plan.decision, ptlas::Decision::PerformUpdate { next_updates: 1 });
+        assert_eq!(plan.flags & ptlas::PERFORM_UPDATE, ptlas::PERFORM_UPDATE);
+
+        // The device rejected it: activation fails closed and the seam yields no PTLAS plan,
+        // so the build path records the ordinary full build.
+        let rejected = ptlas::inert_gpu(InertAnswer::Rejected("prebuild size 0"));
+        assert_eq!(rejected, None);
+        assert!(!ptlas::can_activate(true, rejected));
+        assert_eq!(
+            ptlas_build(true, rejected, Some(slot), Some(resident), COUNT, RAW, sizes(), EVERY),
+            None
+        );
+
+        // A null address is a rejection too, never an activation.
+        assert_eq!(ptlas::inert_gpu(InertAnswer::Built(0)), None);
+        assert!(!ptlas::can_activate(true, ptlas::inert_gpu(InertAnswer::Built(0))));
     }
 }
 
