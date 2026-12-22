@@ -872,6 +872,12 @@ impl Hosted {
         matches!(self.made.get(), Some(None))
     }
 
+    /// Its entry left the registry (or was replaced by a later event at its
+    /// address): a slot may keep it for a frame or two yet.
+    pub(crate) fn leaving(&self) -> bool {
+        self.left.load(Relaxed)
+    }
+
     /// An entry of the registry holds it from now on.
     fn enter(&self) {
         self.entries.fetch_add(1, Relaxed);

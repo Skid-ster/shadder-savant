@@ -1908,9 +1908,40 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// The operations the mip store needs from a hosted texture. Monomorphized
+/// for the production `Arc<Hosted>` and deterministic store tests.
+trait StoreTexture: Clone {
+    fn same(&self, other: &Self) -> bool;
+    fn unmade(&self) -> bool;
+    fn bytes(&self) -> Option<u64>;
+    /// Its entry left the registry (or was replaced): a slot may keep it for
+    /// a frame or two, so its bytes are not free space yet. Retirement reads
+    /// it (`crate::mips`, the kept textures).
+    #[allow(dead_code)]
+    fn leaving(&self) -> bool;
+}
+
+impl StoreTexture for Arc<Hosted> {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+
+    fn unmade(&self) -> bool {
+        self.as_ref().unmade()
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        self.as_ref().bytes()
+    }
+
+    fn leaving(&self) -> bool {
+        self.as_ref().leaving()
+    }
+}
+
 /// A texture of the store.
-struct Stored {
-    hosted: Arc<Hosted>,
+struct Stored<T = Arc<Hosted>> {
+    hosted: T,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1922,11 +1953,49 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// First mip levels present in [`Store`], indexed by source `(path, index)`.
+/// Lookups scan only the few mip variants retained for that source texture.
+#[derive(Default)]
+struct ContentIndex(HashMap<(u32, u32), Vec<u32>>);
+
+impl ContentIndex {
+    fn insert(&mut self, name: Name) {
+        let levels = self.0.entry((name.path, name.index)).or_default();
+        if !levels.contains(&name.first) {
+            levels.push(name.first);
+        }
+    }
+
+    fn remove(&mut self, name: Name) {
+        if let Some(levels) = self.0.get_mut(&(name.path, name.index)) {
+            levels.retain(|&f| f != name.first);
+            if levels.is_empty() {
+                self.0.remove(&(name.path, name.index));
+            }
+        }
+    }
+
+    /// The first levels of `name`'s source in the index finer than its own.
+    fn finer(&self, name: Name) -> impl Iterator<Item = u32> + '_ {
+        self.0
+            .get(&(name.path, name.index))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&f| f < name.first)
+    }
+
+    #[cfg(test)]
+    fn has_finer(&self, name: Name) -> bool {
+        self.finer(name).next().is_some()
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-#[derive(Default)]
-struct Store {
-    by_name: HashMap<Name, Stored>,
+struct Store<T = Arc<Hosted>> {
+    by_name: HashMap<Name, Stored<T>>,
+    by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1944,6 +2013,22 @@ struct Store {
     recent: Option<crate::stabviz::RecentDrops>,
 }
 
+impl<T> Default for Store<T> {
+    fn default() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            by_content: ContentIndex::default(),
+            kept: BTreeMap::new(),
+            tick: 0,
+            kept_bytes: 0,
+            going: VecDeque::new(),
+            looked: None,
+            limit: 0,
+            recent: None,
+        }
+    }
+}
+
 /// Frames a dropped texture's name is remembered, for the stall
 /// experiment's churn count (`crate::stabviz`): a texture asked for again
 /// within them was dropped under the budget and uploaded again.
@@ -1959,11 +2044,24 @@ fn name_key(name: &Name) -> u64 {
     h
 }
 
-impl Store {
+impl<T: StoreTexture> Store<T> {
+    fn insert_entry(&mut self, name: Name, stored: Stored<T>) {
+        // A replaced texture is dropped here (no `deferred`: the MIPS lock is
+        // released before anything is destroyed, `crate::host::retire`).
+        self.by_name.insert(name, stored);
+        self.by_content.insert(name);
+    }
+
+    fn remove_entry(&mut self, name: Name) -> Option<Stored<T>> {
+        let removed = self.by_name.remove(&name)?;
+        self.by_content.remove(name);
+        Some(removed)
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(T, Option<Arc<Hashes>>)> {
         if crate::stabviz::on() && !self.by_name.contains_key(&name) {
             let frame = crate::frame::current();
             let recent = self.recent.get_or_insert_with(|| crate::stabviz::RecentDrops::new(1024, CHURN_FRAMES));
@@ -2003,7 +2101,7 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -2013,21 +2111,21 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         true
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
+    fn release(&mut self, name: Name, hosted: &T) {
+        let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            self.remove_entry(name);
             return;
         };
         self.tick += 1;
@@ -2090,7 +2188,7 @@ impl Store {
     /// The kept textures `which` picks leave the store (counted, as
     /// [`Store::drop_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
-    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored<T>) -> bool) -> u64 {
         let picked: Vec<u64> = self
             .kept
             .iter()
@@ -2120,7 +2218,7 @@ impl Store {
             let key = name_key(&name);
             self.recent.get_or_insert_with(|| crate::stabviz::RecentDrops::new(1024, CHURN_FRAMES)).note(frame, key);
         }
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -4122,5 +4220,161 @@ mod refusal_tests {
         assert_eq!(probe(&mut history, &sparse, 2), [1]);
         // The window over, heap 2 is tried again.
         assert_eq!(probe(&mut history, &sparse, 17), [2]);
+    }
+}
+
+#[cfg(test)]
+mod store_content_tests {
+    use super::*;
+
+    struct FakeState {
+        bytes: Option<u64>,
+        leaving: bool,
+    }
+
+    #[derive(Clone)]
+    struct FakeTexture(Arc<FakeState>);
+
+    impl FakeTexture {
+        fn made(bytes: u64) -> Self {
+            Self(Arc::new(FakeState { bytes: Some(bytes), leaving: false }))
+        }
+
+        fn unmade() -> Self {
+            Self(Arc::new(FakeState { bytes: None, leaving: false }))
+        }
+    }
+
+    impl StoreTexture for FakeTexture {
+        fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+
+        fn unmade(&self) -> bool {
+            self.0.bytes.is_none()
+        }
+
+        fn bytes(&self) -> Option<u64> {
+            self.0.bytes
+        }
+
+        fn leaving(&self) -> bool {
+            self.0.leaving
+        }
+    }
+
+    fn name(path: u32, index: u32, first: u32) -> Name {
+        Name { path, index, first }
+    }
+
+    /// The content index is exactly the one `by_name`'s keys give, and the
+    /// kept side agrees with the entries it names.
+    fn assert_consistent(store: &Store<FakeTexture>) {
+        let sorted = |index: &ContentIndex| {
+            let mut sources: Vec<_> = index
+                .0
+                .iter()
+                .map(|(&source, levels)| {
+                    let mut levels = levels.clone();
+                    levels.sort_unstable();
+                    (source, levels)
+                })
+                .collect();
+            sources.sort_unstable();
+            sources
+        };
+        let mut rebuilt = ContentIndex::default();
+        for &name in store.by_name.keys() {
+            rebuilt.insert(name);
+        }
+        assert_eq!(sorted(&store.by_content), sorted(&rebuilt));
+        let mut bytes = 0;
+        for (&since, name) in &store.kept {
+            let stored = &store.by_name[name];
+            assert_eq!((stored.users, stored.since), (0, since), "{name:?}");
+            bytes += stored.bytes;
+        }
+        assert_eq!(store.kept_bytes, bytes);
+    }
+
+    #[test]
+    fn content_index_tracks_variants_and_removes_empty_sources() {
+        let mut index = ContentIndex::default();
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        index.insert(coarse);
+        index.insert(coarse);
+        index.insert(fine);
+
+        assert!(index.has_finer(coarse));
+        assert!(!index.has_finer(fine));
+        assert_eq!(index.0.get(&(3, 7)).unwrap(), &[6, 2]);
+
+        index.remove(fine);
+        assert!(!index.has_finer(coarse));
+        index.remove(coarse);
+        assert!(!index.0.contains_key(&(3, 7)));
+    }
+
+    #[test]
+    fn content_index_tracks_finer_and_coarser_levels_and_cleans_up() {
+        let mut idx = ContentIndex::default();
+        let mip0 = name(10, 20, 0);
+        let mip2 = name(10, 20, 2);
+        let mip4 = name(10, 20, 4);
+        let other = name(10, 21, 0);
+
+        idx.insert(mip2);
+        idx.insert(mip2); // idempotent
+        idx.insert(mip4);
+        idx.insert(other);
+
+        assert!(!idx.has_finer(mip2));
+        assert!(idx.has_finer(mip4));
+        assert!(!idx.has_finer(other));
+
+        idx.insert(mip0);
+        assert!(idx.has_finer(mip2));
+        assert!(idx.has_finer(mip4));
+        let mut coarser: Vec<_> =
+            idx.0.get(&(mip0.path, mip0.index)).unwrap().iter().copied().filter(|&first| first > mip0.first).collect();
+        coarser.sort_unstable();
+        assert_eq!(coarser, vec![2, 4]);
+
+        idx.remove(mip0);
+        assert!(!idx.has_finer(mip2));
+        idx.remove(mip2);
+        idx.remove(mip4);
+        assert!(!idx.0.contains_key(&(10, 20)));
+        assert!(idx.0.contains_key(&(10, 21)));
+    }
+
+    #[test]
+    fn entries_route_through_the_content_index() {
+        let mut store = Store::<FakeTexture>::default();
+        let coarse = name(3, 7, 6);
+        let fine = name(3, 7, 2);
+        let texture = FakeTexture::made(10);
+        assert!(texture.same(&texture.clone()));
+        assert!(!texture.same(&FakeTexture::made(10)), "distinct textures are not the same");
+        assert!(!texture.leaving());
+        let entry = |hosted: FakeTexture| Stored { hosted, key: [0; 14], users: 1, since: 0, bytes: 0, hashes: None };
+        store.insert_entry(coarse, entry(texture));
+        store.insert_entry(fine, entry(FakeTexture::made(4)));
+        assert_consistent(&store);
+        assert_eq!(store.by_content.0[&(3, 7)], [6, 2]);
+        assert!(store.by_content.has_finer(coarse));
+        // Removing the finer variant leaves the source; removing the last removes it.
+        store.remove_entry(fine);
+        assert_consistent(&store);
+        assert!(!store.by_content.has_finer(coarse));
+        assert!(store.remove_entry(coarse).is_some());
+        assert_consistent(&store);
+        assert!(store.by_content.0.is_empty());
+        // An unmade texture is an entry like any other until it is removed.
+        store.insert_entry(name(4, 1, 0), entry(FakeTexture::unmade()));
+        assert_consistent(&store);
+        assert!(store.remove_entry(name(4, 1, 0)).is_some_and(|s| s.hosted.unmade()));
+        assert_consistent(&store);
     }
 }
