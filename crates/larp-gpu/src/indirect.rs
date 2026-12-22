@@ -603,6 +603,29 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
+/// The programs whose record can pass [`PART`] in a dimension but whose bound
+/// is not read: bf9947d (Darner) keeps them split anyway. They are the
+/// reflection / ray-binning / screen-probe passes whose record grows with the
+/// render size; an `ExecuteIndirect` record asking more than [`PART`] groups in
+/// a dimension is invalid (black tiles, issue 666). Only used when
+/// [`split_screen_passes`] is on. By hash, in order.
+const SCREEN_PASSES: &[&str] = &[
+    "03e3e26783a5799b", // RayBudgeting_Cull_RayBinning
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "7168dd781ca7efb9", // RayPrePass_Opaque_SSR
+    "d2b169b82f67ec5b", // RayPrePass_Alpha
+    "dd411d22d78b3625", // GenerateRayBins
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+];
+
+/// `LARP_SPLIT_SCREEN_PASSES=1`: execute [`SCREEN_PASSES`] in parts too. Off by
+/// default: it changes how those six dispatches are recorded (a clamp pass, a
+/// barrier and [`SPLIT`] executions instead of one).
+pub(crate) fn split_screen_passes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SPLIT_SCREEN_PASSES").is_ok_and(|s| s.trim() == "1"))
+}
+
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
 /// [`PART`] groups in x at a render size the layer gives.
@@ -762,9 +785,15 @@ pub(crate) fn bound_guarded(
 }
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (and of
+/// [`SCREEN_PASSES`] when [`split_screen_passes`] is on).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    bounded_with(hash, split_screen_passes())
+}
+
+/// [`bounded`], with the [`SCREEN_PASSES`] mitigation given explicitly.
+fn bounded_with(hash: &str, screen_passes: bool) -> Option<Bound> {
+    if OVER.binary_search(&hash).is_ok() || (screen_passes && SCREEN_PASSES.binary_search(&hash).is_ok()) {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -975,8 +1004,10 @@ mod guarded_tests {
     #[test]
     fn guarded_programs_otherwise_run_unclamped() {
         // The guard matters only where `bounded` would run the record as made.
+        // `false`: with the screen-pass mitigation on, f22a76fcb967ee59 is
+        // split through OVER instead.
         for h in GUARDED {
-            assert!(bounded(h).is_some(), "{h} is already executed in parts");
+            assert!(bounded_with(h, false).is_some(), "{h} is already executed in parts");
         }
     }
 }
@@ -1034,6 +1065,28 @@ mod tests {
             assert_eq!(tiles <= PART, parts <= 8);
             assert_eq!(tiles * 4 <= SPLIT * PART, parts <= 8);
         }
+    }
+
+    #[test]
+    fn screen_sized_unread_programs_are_split() {
+        // bf9947d (Darner): these reflection / screen-probe passes grow with
+        // the render size, so their record can ask more than PART groups in a
+        // dimension even though no bound of it is read.
+        assert!(SCREEN_PASSES.windows(2).all(|w| w[0] < w[1]), "SCREEN_PASSES must be sorted");
+        for (hash, pass) in [
+            ("03e3e26783a5799b", "ray budget cull"),
+            ("6d7fe7745ab9c6d8", "visibility-buffer rays"),
+            ("7168dd781ca7efb9", "opaque ray pre-pass"),
+            ("d2b169b82f67ec5b", "alpha ray pre-pass"),
+            ("dd411d22d78b3625", "ray bin builder"),
+            ("f22a76fcb967ee59", "screen-probe rays"),
+        ] {
+            assert_eq!(bounded_with(hash, true), None, "{pass} ({hash}) must be split");
+            // Off by default: the flag alone decides, and unread runs as made.
+            assert_eq!(bounded_with(hash, false), Some(Bound::Unread), "{pass} ({hash})");
+        }
+        // An ordinary unread program is still executed as the title made it.
+        assert_eq!(bounded_with("0000000000000000", true), Some(Bound::Unread));
     }
 
     #[test]
