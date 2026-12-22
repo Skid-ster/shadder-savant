@@ -2239,10 +2239,23 @@ fn check_compaction() {
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
         return;
     }
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
-    if sparse.is_empty() || free == 0 {
+    let Some((ids, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    if ids.is_empty() || free == 0 {
         return;
     }
+    // The shim reports only the heap ids today, so one page, revision 0 for
+    // every heap and no pressure level: refusals expire by frame until it
+    // reports a page and pool revisions (survey-mips.md step 2).
+    let sparse = SparseHeaps {
+        revisions: vec![0; ids.len()],
+        ids,
+        page: 0,
+        pressure: Pressure {
+            over_target: card_over,
+            at_budget: figures.is_some_and(|(used, target)| used >= target),
+            level: 0,
+        },
+    };
     // Under pressure we can retry on the next frame if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
     if let Ok(mut guard) = MIPS.try_lock()
@@ -2260,9 +2273,177 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
+/// The most bytes and textures moved at one look when the card is calm
+/// (below its target): a smaller slice, so a look does not absorb a long
+/// driver-and-descriptor burst. Under pressure the [`COMPACT_MOST_BYTES`]
+/// slice (vodka `maintenance.rs:352-384`).
+const COMPACT_CALM_BYTES: u64 = 8 << 20;
+const COMPACT_CALM_TEXTURES: usize = 12;
+
+/// How a look found the card, for the slice and the refusal history: over
+/// the target, at it, and a level counting pressure changes. Vodka's
+/// `Pressure` (`maintenance.rs:319`): a change reopens every refusal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pressure {
+    over_target: bool,
+    at_budget: bool,
+    level: u32,
+}
+
+impl Pressure {
+    fn under(self) -> bool {
+        self.over_target || self.at_budget || self.level > 0
+    }
+}
+
+/// The sparse heaps one look scans, with what the refusal history keys on:
+/// the allocator page they came from, each heap's pool revision, and the
+/// card's pressure. Today the shim reports only the heap ids
+/// (`texheap::sparse`), so the page is 0 and every revision is 0: a refusal
+/// expires by frame until it reports a page and revisions.
+struct SparseHeaps {
+    ids: Vec<u64>,
+    page: usize,
+    revisions: Vec<u64>,
+    pressure: Pressure,
+}
+
+/// Why a relocation was refused, and how many frames its heap waits before
+/// it is tried again (vodka `maintenance.rs:301-315`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // `Rejected` and `Driver` await the shim's refusal code.
+enum Refusal {
+    NoFit,
+    Rejected,
+    Driver,
+}
+
+impl Refusal {
+    fn retry_after(self) -> u64 {
+        match self {
+            Self::NoFit => 16,
+            Self::Rejected => 8,
+            Self::Driver => 0,
+        }
+    }
+}
+
+/// What one candidate's turn did: passed over (nothing to move), refused,
+/// or placed with the bytes moved.
+enum Attempt {
+    Skip,
+    Refused(Refusal),
+    Placed(u64),
+}
+
+/// The work one look may do.
+#[derive(Clone, Copy)]
+struct Limits {
+    max_textures: usize,
+    max_bytes: u64,
+}
+
+impl Limits {
+    #[cfg(test)]
+    const fn full() -> Self {
+        Self { max_textures: COMPACT_MOST_TEXTURES, max_bytes: COMPACT_MOST_BYTES }
+    }
+
+    fn for_pass(pressure: Pressure) -> Self {
+        if pressure.under() {
+            Self { max_textures: COMPACT_MOST_TEXTURES, max_bytes: COMPACT_MOST_BYTES }
+        } else {
+            Self { max_textures: COMPACT_CALM_TEXTURES, max_bytes: COMPACT_CALM_BYTES }
+        }
+    }
+}
+
+/// The placement loop: up to `limits`, ending after [`COMPACT_MOST_REFUSED`]
+/// refusals. Returns the placed sources.
+fn place_limited<T>(order: Vec<T>, limits: Limits, mut relocate: impl FnMut(&T) -> Attempt) -> Vec<T> {
+    let mut placed = Vec::new();
+    let (mut total, mut refused) = (0u64, 0u32);
+    for source in order {
+        if placed.len() >= limits.max_textures || total >= limits.max_bytes || refused >= COMPACT_MOST_REFUSED {
+            break;
+        }
+        match relocate(&source) {
+            Attempt::Skip => continue,
+            Attempt::Refused(_) => refused += 1,
+            Attempt::Placed(bytes) => {
+                total = total.saturating_add(bytes);
+                placed.push(source);
+            }
+        }
+    }
+    placed
+}
+
+/// What earlier looks refused, so a blocked prefix does not hide the tail:
+/// per (heap, hosted) the pool revision and the frame to try it again, and
+/// per allocator page where the last look stopped. Vodka's `Refusals`
+/// (`maintenance.rs:317-330`). Holds no GPU resource.
+#[derive(Default)]
+struct Refusals {
+    pressure: Pressure,
+    seen: HashMap<(u64, usize), (u64, u64)>,
+    resume_after: Vec<Option<(u64, usize)>>,
+}
+
+impl Refusals {
+    fn place_limited<T>(
+        &mut self,
+        mut order: Vec<T>,
+        sparse: &SparseHeaps,
+        frame: u64,
+        limits: Limits,
+        identity: impl Fn(&T) -> (u64, usize),
+        rank: impl Fn(&T) -> usize,
+        mut relocate: impl FnMut(&T) -> Attempt,
+    ) -> Vec<T> {
+        if self.pressure != sparse.pressure {
+            self.seen.clear();
+            self.resume_after.clear();
+            self.pressure = sparse.pressure;
+        }
+        self.seen.retain(|_, &mut (_, retry)| retry > frame);
+        if self.resume_after.len() <= sparse.page {
+            self.resume_after.resize(sparse.page + 1, None);
+        }
+        let cursor = &mut self.resume_after[sparse.page];
+        if let Some(last) = cursor.take()
+            && let Some(i) = order.iter().position(|candidate| identity(candidate) == last)
+        {
+            order.rotate_left(i + 1);
+        }
+        let mut failures = 0u32;
+        place_limited(order, limits, |candidate| {
+            let key = identity(candidate);
+            let revision = sparse.revisions.get(rank(candidate)).copied().unwrap_or(0);
+            if self.seen.get(&key).is_some_and(|&(seen, _)| seen == revision) {
+                return Attempt::Skip;
+            }
+            match relocate(candidate) {
+                Attempt::Refused(reason) => {
+                    failures += 1;
+                    if failures == COMPACT_MOST_REFUSED {
+                        *cursor = Some(key);
+                    }
+                    let delay = reason.retry_after();
+                    if delay != 0 {
+                        self.seen.insert(key, (revision, frame.saturating_add(delay)));
+                    }
+                    Attempt::Refused(reason)
+                }
+                other => other,
+            }
+        })
+    }
+}
+
+fn compact(m: &mut Mips, sparse: &SparseHeaps) {
     let Some(host) = crate::host::host() else { return };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let rank = |heap: u64| sparse.ids.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
@@ -2312,36 +2493,45 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
-    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
-    for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
-            break;
-        }
-        let Some(old) = g.hosted.made() else { continue };
-        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
-        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            refused += 1;
-            COMPACTED[3].fetch_add(1, Relaxed);
-            continue;
-        };
-        let new = g.hosted.moved(texture, size);
-        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
-        for &handle in &g.handles {
-            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-            let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
-            r.shown = Some((first, shape, new.clone()));
-        }
-        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &g.hosted)
-        {
-            s.hosted = new;
-        }
-        moved += 1;
-        bytes += size;
-    }
-    COMPACTED[0].fetch_add(moved as u64, Relaxed);
-    COMPACTED[1].fetch_add(bytes, Relaxed);
+    static HISTORY: OnceLock<Mutex<Refusals>> = OnceLock::new();
+    let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
+    let limits = Limits::for_pass(sparse.pressure);
+    history.place_limited(
+        order,
+        sparse,
+        frame,
+        limits,
+        |g| (g.hosted.heap(), Arc::as_ptr(&g.hosted) as usize),
+        |g| g.rank,
+        |g| {
+            let Some(old) = g.hosted.made() else { return Attempt::Skip };
+            let Some(count) = single_plane_subresources(g.hosted.desc()) else { return Attempt::Skip };
+            let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+                COMPACTED[3].fetch_add(1, Relaxed);
+                return Attempt::Refused(Refusal::NoFit);
+            };
+            let new = g.hosted.moved(texture, size);
+            let mut ops = vec![Op::Copy {
+                from: g.hosted.clone(),
+                into: new.clone(),
+                subresources: (0..count).map(|i| (i, i)).collect(),
+            }];
+            for &handle in &g.handles {
+                let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+                let Some((first, shape, _)) = r.shown.clone() else { continue };
+                exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+                r.shown = Some((first, shape, new.clone()));
+            }
+            if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+                && Arc::ptr_eq(&s.hosted, &g.hosted)
+            {
+                s.hosted = new;
+            }
+            COMPACTED[0].fetch_add(1, Relaxed);
+            COMPACTED[1].fetch_add(size, Relaxed);
+            Attempt::Placed(size)
+        },
+    );
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3700,5 +3890,117 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn snapshot(ids: &[u64]) -> SparseHeaps {
+        SparseHeaps {
+            ids: ids.to_vec(),
+            page: 0,
+            revisions: vec![1; ids.len()],
+            pressure: Pressure::default(),
+        }
+    }
+
+    fn rank_of(ids: &[u64], heap: &u64) -> usize {
+        ids.iter().position(|h| h == heap).unwrap()
+    }
+
+    #[test]
+    fn a_blocked_prefix_does_not_hide_the_next_texture() {
+        // Five sparse heaps, ranks 0..=4. The first four always refuse; the fifth places.
+        let ids: Vec<u64> = (1..=5).collect();
+        let sparse = snapshot(&ids);
+        let mut history = Refusals::default();
+        let mut relocate = |heap: &u64| {
+            if *heap == 5 { Attempt::Placed(4096) } else { Attempt::Refused(Refusal::NoFit) }
+        };
+        // First look is allowed to stop at COMPACT_MOST_REFUSED (4 refusals).
+        let first = history.place_limited(
+            ids.clone(),
+            &sparse,
+            0,
+            Limits::full(),
+            |h| (*h, *h as usize),
+            |h| rank_of(&ids, h),
+            &mut relocate,
+        );
+        assert!(first.is_empty());
+        // Second look must resume past the blocked prefix, not repeat heaps 1..=4.
+        let second = history.place_limited(
+            ids.clone(),
+            &sparse,
+            1,
+            Limits::full(),
+            |h| (*h, *h as usize),
+            |h| rank_of(&ids, h),
+            &mut relocate,
+        );
+        assert_eq!(second, vec![5]);
+    }
+
+    #[test]
+    fn a_tail_longer_than_the_retry_window_is_still_visited() {
+        // Vodka's `expired_heads_cannot_starve_a_tail_longer_than_the_retry_window`:
+        // 41 candidates, all refusing: across 11 looks every candidate is visited.
+        let ids: Vec<u64> = (1..=41).collect();
+        let sparse = snapshot(&ids);
+        let mut history = Refusals::default();
+        let mut tried = Vec::new();
+        for frame in 0..=10 {
+            history.place_limited(
+                ids.clone(),
+                &sparse,
+                frame,
+                Limits::full(),
+                |h| (*h, *h as usize),
+                |h| rank_of(&ids, h),
+                |h| {
+                    tried.push(*h);
+                    Attempt::Refused(Refusal::Rejected)
+                },
+            );
+        }
+        assert_eq!(&tried[..41], &ids[..]);
+    }
+
+    #[test]
+    fn a_calm_card_moves_less_per_look_than_a_pressured_one() {
+        let calm = Limits::for_pass(Pressure::default());
+        assert_eq!((calm.max_textures, calm.max_bytes), (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES));
+        let pressed = Limits::for_pass(Pressure { over_target: true, ..Pressure::default() });
+        assert_eq!((pressed.max_textures, pressed.max_bytes), (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES));
+    }
+
+    #[test]
+    fn a_pressure_change_reopens_every_refusal() {
+        let ids = [1u64, 2];
+        let mut sparse = snapshot(&ids);
+        let mut history = Refusals::default();
+        let probe = |history: &mut Refusals, sparse: &SparseHeaps, frame| {
+            let mut tried = Vec::new();
+            history.place_limited(
+                ids.to_vec(),
+                sparse,
+                frame,
+                Limits::full(),
+                |h| (*h, *h as usize),
+                |h| rank_of(&ids, h),
+                |h| {
+                    tried.push(*h);
+                    Attempt::Refused(Refusal::NoFit)
+                },
+            );
+            tried
+        };
+        assert_eq!(probe(&mut history, &sparse, 0), [1, 2]);
+        // Both wait their retry window.
+        assert!(probe(&mut history, &sparse, 1).is_empty());
+        sparse.pressure.level += 1;
+        assert_eq!(probe(&mut history, &sparse, 2), [1, 2]);
     }
 }
