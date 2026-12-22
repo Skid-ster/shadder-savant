@@ -1,10 +1,13 @@
 //! Persistent TLAS (`LARP_PTLAS=1`, strictly default-OFF).
 //!
 //! Ported from upstream `rt/ptlas.rs` (v0.8.1). The pure state machine, env
-//! parsing, slot table and counters are self-contained and live here behind the
-//! strictly default-OFF `LARP_PTLAS` switch; the D3D12 build-path wiring and the
-//! hardware tests are not yet hooked into our `rt.rs` build path (see
-//! `port-rt-ptlas.md`).
+//! parsing, slot table and counters live here behind the strictly default-OFF
+//! `LARP_PTLAS` switch, and [`plan`] is what our `rt.rs` build path consumes
+//! (through `rt::ptlas_build`, tested without a device). Activation still needs a
+//! layer-owned inert stand-in BLAS ([`can_activate`]) so no instance can become
+//! inactive across an in-place `PERFORM_UPDATE`: `build_inert_blas`, the
+//! `INSTANCES_PTLAS` swap in the instance pass and the hardware tests are
+//! device-only and stay deferred (see `wire-ptlas.md`).
 //!
 //! `scarlett.exe` creates and rebuilds its 4 per-partition TLASes from scratch every frame
 //! (`scene=0, partitions 0..3`, zero `ALLOW_UPDATE`), reusing the same guest destination VAs
@@ -19,6 +22,9 @@
 //! - Strictly fails closed to a normal non-`ALLOW_UPDATE` full build if `dest_size` or
 //!   `scratch_size` cannot fit the `ALLOW_UPDATE` prebuild requirements.
 
+// The instance-translation shader and its root-constant count are kept for the
+// deferred instance-pass swap (hardware-only, see `wire-ptlas.md`), and the slot
+// rollback and shutdown log for the deferred recording-rollback and shutdown hook.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -317,6 +323,49 @@ pub(super) fn decide(
         Decision::FullAllowUpdate(FullReason::Initial)
     } else {
         Decision::FallbackNormalFull
+    }
+}
+
+/// What the build path takes from one [`Decision`]: the build flags to record with and,
+/// when the destination keeps a slot, how many updates it has since its last full build
+/// (`None`: fail-closed, no slot kept).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Plan {
+    pub(super) decision: Decision,
+    pub(super) flags: u32,
+    pub(super) updates_since_rebuild: Option<u32>,
+}
+
+/// Maps a [`Decision`] to the flags the build path records and the slot it keeps after it:
+/// `PerformUpdate` adds `ALLOW_UPDATE | PERFORM_UPDATE` (the build becomes in place),
+/// `FullAllowUpdate` keeps `ALLOW_UPDATE` alone, and `FallbackNormalFull` strips both so
+/// the build is the ordinary full one. Pure: the build path and its tests take the same.
+pub(super) fn plan(
+    prev: Option<Slot>,
+    resident: Option<Resident>,
+    num_descs: u32,
+    raw_flags: u32,
+    sizes: SizeBudget,
+    every: u32,
+) -> Plan {
+    let decision = decide(prev, resident, num_descs, raw_flags, sizes, every);
+    let base_flags = (raw_flags & !PERFORM_UPDATE) | ALLOW_UPDATE;
+    match decision {
+        Decision::PerformUpdate { next_updates } => Plan {
+            decision,
+            flags: base_flags | PERFORM_UPDATE,
+            updates_since_rebuild: Some(next_updates),
+        },
+        Decision::FullAllowUpdate(_) => Plan {
+            decision,
+            flags: base_flags,
+            updates_since_rebuild: Some(0),
+        },
+        Decision::FallbackNormalFull => Plan {
+            decision,
+            flags: raw_flags & !(ALLOW_UPDATE | PERFORM_UPDATE),
+            updates_since_rebuild: None,
+        },
     }
 }
 

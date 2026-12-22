@@ -1459,6 +1459,9 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
+    // The persistent-TLAS slot (if any) names a structure that is ending: drop it with the
+    // record, as upstream does, so a later build at this address starts over.
+    ptlas::note(at, None);
     // The heap slots that show it keep it until the title writes them again.
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
         crate::host::retire(old);
@@ -3647,6 +3650,31 @@ mod indexed_table_tests {
     }
 }
 
+/// The layer-owned inert stand-in BLAS's GPU VA, if one was built. `ptlas::build_inert_blas`
+/// needs a D3D12 device and is hardware-only, still deferred (see `rt/ptlas.rs`), so no path
+/// has one yet: the persistent-TLAS decision layer is wired but cannot activate.
+fn ptlas_inert_blas_gpu() -> Option<u64> {
+    None
+}
+
+/// The persistent-TLAS plan for one top-level full build (`LARP_PTLAS=1`, strictly
+/// default-OFF), or `None` when the layer is off or has no inert stand-in BLAS: an in-place
+/// update needs one so no instance can become inactive ([`ptlas::can_activate`]). Pure, so
+/// the build path and its test take the same decision.
+fn ptlas_build(
+    is_enabled: bool,
+    inert_blas_gpu: Option<u64>,
+    prev: Option<ptlas::Slot>,
+    resident: Option<ptlas::Resident>,
+    num_descs: u32,
+    raw_flags: u32,
+    sizes: ptlas::SizeBudget,
+    every: u32,
+) -> Option<ptlas::Plan> {
+    ptlas::can_activate(is_enabled, inert_blas_gpu)
+        .then(|| ptlas::plan(prev, resident, num_descs, raw_flags, sizes, every))
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3873,16 +3901,56 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            let updating = flags & 0x20 != 0;
-            if updating {
+            if flags & 0x20 != 0 {
                 // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
                 // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
                 // updated/compacted BLASes.
                 flags &= !ALLOW_COMPACTION;
             }
             let instance_descs = instances.map_or(0, |t| t.0);
+            let mut info = job.info;
+            // Persistent TLAS (LARP_PTLAS=1, strictly default-OFF): only a top-level full
+            // build is promoted, and only with the inert stand-in BLAS (ptlas::can_activate)
+            // so no instance can become inactive across an in-place update.
+            let mut ptlas_plan = None;
+            if job.top && !update {
+                let inert = ptlas_inert_blas_gpu();
+                if ptlas::can_activate(ptlas::enabled(), inert) {
+                    // The sizes an ALLOW_UPDATE build asks for, which the ordinary prebuild
+                    // (without ALLOW_UPDATE) does not report.
+                    let sized = host_inputs(true, flags | ptlas::ALLOW_UPDATE, job.count, &[], if job.count > 0 { ready.empty_gpu } else { 0 });
+                    let mut allow = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                    // SAFETY: inputs whose description lives through the call; D3D12 reads no address.
+                    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&sized, &mut allow) };
+                    let plan = ptlas_build(
+                        ptlas::enabled(),
+                        inert,
+                        ptlas::get(job.dest),
+                        // (a structure in the map is the last one recorded there; this path has no
+                        // submitted generation to tell whether the card has run its build)
+                        mapped.as_ref().map(|s| ptlas::Resident { top: s.0, updatable: s.1, gpu: s.4, ready: true }),
+                        job.count,
+                        flags,
+                        ptlas::SizeBudget {
+                            dest_size: job.span.as_ref().map(|s| s.1),
+                            scratch_size: job.scratch.map(|(_, range)| range),
+                            result_bytes: allow.ResultDataMaxSizeInBytes,
+                            build_scratch_bytes: allow.ScratchDataSizeInBytes,
+                            update_scratch_bytes: allow.UpdateScratchDataSizeInBytes,
+                        },
+                        ptlas::rebuild_every(),
+                    );
+                    if let Some(plan) = plan {
+                        flags = plan.flags;
+                        if !matches!(plan.decision, ptlas::Decision::FallbackNormalFull) {
+                            info = allow;
+                        }
+                        ptlas_plan = Some(plan);
+                    }
+                }
+            }
+            let updating = flags & 0x20 != 0;
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
             let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
@@ -4037,6 +4105,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updated,
                 },
             );
+            if let Some(plan) = ptlas_plan {
+                let slot = plan.updates_since_rebuild.map(|updates| ptlas::Slot {
+                    num_descs: job.count,
+                    base_flags: flags & !ptlas::PERFORM_UPDATE,
+                    gpu,
+                    updates_since_rebuild: updates,
+                    // No discarded-recording rollback on this path yet (ptlas::cancel_recording
+                    // is never called): 0 names no recording.
+                    record_id: 0,
+                });
+                ptlas::record_decision(plan.decision);
+                ptlas::note(job.dest, slot);
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4363,6 +4444,89 @@ mod build_batch_tests {
         assert!(batch.push(true, 0x2000, 0x100, 0xA000, 0x100));
         assert!(!batch.push(true, 0x2100, 0x100, 0xA100, 0x100));
         assert!(batch.push(false, 0x3000, 0x100, 0xB000, 0x100));
+    }
+}
+
+/// The persistent-TLAS seam the build path ([`record_jobs`]) consults, without a device.
+#[cfg(test)]
+mod ptlas_build_tests {
+    use super::{ptlas, ptlas_build};
+
+    fn sizes() -> ptlas::SizeBudget {
+        ptlas::SizeBudget {
+            dest_size: Some(1 << 20),
+            scratch_size: Some(1 << 20),
+            result_bytes: 256 << 10,
+            build_scratch_bytes: 128 << 10,
+            update_scratch_bytes: 64 << 10,
+        }
+    }
+
+    fn resident(gpu: u64) -> ptlas::Resident {
+        ptlas::Resident { top: true, updatable: true, gpu, ready: true }
+    }
+
+    #[test]
+    fn the_build_path_takes_a_rebuild_decision_on_the_cadence_frame() {
+        const COUNT: u32 = 2829;
+        const RAW: u32 = 0x4; // PREFER_FAST_TRACE, no ALLOW_UPDATE
+        const EVERY: u32 = 4;
+        let gpu = 0x1_0000_0000;
+        let inert = Some(0xDEAD_0000);
+        let off = ptlas::parse_enabled(None);
+        let on = ptlas::parse_enabled(Some("1")); // LARP_PTLAS=1
+        assert!(!off && on);
+
+        // Strictly default-OFF, and fail-closed without the inert stand-in BLAS.
+        assert_eq!(ptlas_build(off, inert, None, None, COUNT, RAW, sizes(), EVERY), None);
+        assert_eq!(ptlas_build(on, None, None, None, COUNT, RAW, sizes(), EVERY), None);
+
+        // Frame 0: initial full build, flagged so later frames may refit in place.
+        let first = ptlas_build(on, inert, None, None, COUNT, RAW, sizes(), EVERY).expect("PTLAS active");
+        assert_eq!(first.decision, ptlas::Decision::FullAllowUpdate(ptlas::FullReason::Initial));
+        assert_eq!(first.flags & ptlas::ALLOW_UPDATE, ptlas::ALLOW_UPDATE);
+        assert_eq!(first.flags & ptlas::PERFORM_UPDATE, 0);
+        assert_eq!(first.updates_since_rebuild, Some(0));
+        let mut slot = ptlas::Slot {
+            num_descs: COUNT,
+            base_flags: first.flags & !ptlas::PERFORM_UPDATE,
+            gpu,
+            updates_since_rebuild: 0,
+            record_id: 0,
+        };
+
+        // Frames 1..3: in-place PERFORM_UPDATEs.
+        for expected in 1..=3 {
+            let plan = ptlas_build(on, inert, Some(slot), Some(resident(gpu)), COUNT, RAW, sizes(), EVERY)
+                .expect("PTLAS active");
+            assert_eq!(plan.decision, ptlas::Decision::PerformUpdate { next_updates: expected });
+            assert_eq!(plan.flags & ptlas::ALLOW_UPDATE, ptlas::ALLOW_UPDATE);
+            assert_eq!(plan.flags & ptlas::PERFORM_UPDATE, ptlas::PERFORM_UPDATE);
+            assert_eq!(plan.updates_since_rebuild, Some(expected));
+            slot.updates_since_rebuild = expected;
+        }
+
+        // Frame 4: the cadence forces a clean SAH full rebuild, still ALLOW_UPDATE.
+        let refresh = ptlas_build(on, inert, Some(slot), Some(resident(gpu)), COUNT, RAW, sizes(), EVERY)
+            .expect("PTLAS active");
+        assert_eq!(refresh.decision, ptlas::Decision::FullAllowUpdate(ptlas::FullReason::CadenceRefresh));
+        assert_eq!(refresh.flags & ptlas::ALLOW_UPDATE, ptlas::ALLOW_UPDATE);
+        assert_eq!(refresh.flags & ptlas::PERFORM_UPDATE, 0);
+        assert_eq!(refresh.updates_since_rebuild, Some(0));
+
+        // A count change rebuilds too.
+        let changed = ptlas_build(on, inert, Some(slot), Some(resident(gpu)), COUNT + 1, RAW, sizes(), EVERY)
+            .expect("PTLAS active");
+        assert_eq!(changed.decision, ptlas::Decision::FullAllowUpdate(ptlas::FullReason::CountChanged));
+
+        // A destination or scratch that cannot hold an ALLOW_UPDATE build fails closed to
+        // the ordinary full build: both flags stripped, no slot kept.
+        let short = ptlas::SizeBudget { scratch_size: Some(1), ..sizes() };
+        let fallback = ptlas_build(on, inert, Some(slot), Some(resident(gpu)), COUNT, RAW, short, EVERY)
+            .expect("PTLAS active");
+        assert_eq!(fallback.decision, ptlas::Decision::FallbackNormalFull);
+        assert_eq!(fallback.flags & (ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE), 0);
+        assert_eq!(fallback.updates_since_rebuild, None);
     }
 }
 
