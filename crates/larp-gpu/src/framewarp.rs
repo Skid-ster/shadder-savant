@@ -18,6 +18,7 @@ use windows::core::Interface;
 use crate::dlssfg::View;
 use crate::host::Host;
 
+pub(crate) mod field;
 mod margin;
 
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
@@ -173,6 +174,52 @@ pub(crate) fn wants_inputs() -> bool {
 #[inline]
 pub(crate) fn with_fg_active() -> bool {
     active() && WITH_FG.load(Ordering::Relaxed)
+}
+
+/// The optional field describes a rotation around the eye. A translated
+/// view needs depth-dependent disocclusion handling and cannot use it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WarpPath {
+    Direct,
+    FrameGeneration,
+    RotationField,
+}
+
+impl WarpPath {
+    pub(crate) fn for_generation(has_ui_plane: bool, field: bool, refused: bool) -> Option<Self> {
+        if !has_ui_plane {
+            return None;
+        }
+        match (field, refused) {
+            (false, _) => Some(Self::FrameGeneration),
+            (true, false) => Some(Self::RotationField),
+            (true, true) => None,
+        }
+    }
+
+    fn radius(self, radius: f64) -> f64 {
+        if self == Self::RotationField { 0.0 } else { radius }
+    }
+}
+
+pub(crate) fn generation_path(has_ui_plane: bool, refused: bool) -> Option<WarpPath> {
+    if !with_fg_active() {
+        return None;
+    }
+    WarpPath::for_generation(has_ui_plane, fg_field(), refused)
+}
+
+/// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
+/// `0|off|false|no`). Without it DLSS-G pairs a warped picture with unwarped
+/// depth and motion vectors.
+fn fg_field() -> bool {
+    static FIELD: OnceLock<bool> = OnceLock::new();
+    *FIELD.get_or_init(|| {
+        let off = std::env::var("LARP_FRAME_WARP_FG_FIELD").ok().is_some_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        !off
+    })
 }
 
 /// Snapshot of live Reflex 2 Frame Warp metrics for the expanded F9 overlay.
@@ -1440,6 +1487,13 @@ fn transition(
 /// (`hudless_tex`, in `hudless_state`, restored on exit) into a UAV output
 /// texture left in `COPY_SOURCE` for the caller to copy to the swapchain back
 /// buffer before HUD/UI compositing.
+/// A recorded warp: the UAV picture and the camera it warped to. Only a
+/// returned target view authorizes using `output`.
+pub(crate) struct Warped {
+    pub(crate) output: ID3D12Resource,
+    pub(crate) target: View,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_warp(
     host: &Host,
@@ -1449,12 +1503,12 @@ pub(crate) fn record_warp(
     out_size: [u32; 2],
     color_fmt: DXGI_FORMAT,
     inputs: &WarpFrameInputs,
-    fg_active: bool,
-) -> Option<ID3D12Resource> {
+    path: WarpPath,
+) -> Option<Warped> {
     if mode() == Mode::Off {
         return None;
     }
-    if fg_active && !WITH_FG.load(Ordering::Relaxed) {
+    if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -1500,7 +1554,7 @@ pub(crate) fn record_warp(
     }
     let output = eng.output.as_ref()?.clone();
 
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius);
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -1605,7 +1659,10 @@ pub(crate) fn record_warp(
         );
     }
 
-    Some(output)
+    Some(Warped {
+        output,
+        target: target_view,
+    })
 }
 
 #[cfg(test)]
@@ -1779,5 +1836,22 @@ mod tests {
         assert!((soft_clamp(0.01, lim) - 0.01).abs() < 1e-9);
         assert!(soft_clamp(0.5, lim) < lim);
         assert!(soft_clamp(-0.5, lim) > -lim);
+    }
+
+    #[test]
+    fn rotation_only_warp_selects_the_bidirectional_field() {
+        use WarpPath::{Direct, FrameGeneration, RotationField};
+        // A separate UI plane is required before the HUD-less picture can be
+        // warped at all; with the field enabled and not refused, a rotation
+        // uses it instead of the plain generated-frame path.
+        assert_eq!(WarpPath::for_generation(true, false, false), Some(FrameGeneration));
+        assert_eq!(WarpPath::for_generation(true, true, false), Some(RotationField));
+        assert_eq!(WarpPath::for_generation(true, true, true), None);
+        assert_eq!(WarpPath::for_generation(false, false, false), None);
+        assert_eq!(WarpPath::for_generation(false, true, false), None);
+        // The field describes a rotation about the eye: no orbit translation.
+        assert_eq!(Direct.radius(2.0), 2.0);
+        assert_eq!(FrameGeneration.radius(2.0), 2.0);
+        assert_eq!(RotationField.radius(2.0), 0.0);
     }
 }

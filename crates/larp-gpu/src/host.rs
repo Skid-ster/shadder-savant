@@ -15698,8 +15698,9 @@ impl Host {
                         size,
                         format,
                         &fw_in,
-                        false,
-                    );
+                        crate::framewarp::WarpPath::Direct,
+                    )
+                    .map(|warped| warped.output);
                     copy.hold(Box::new(fw_in.depth));
                     res
                 })

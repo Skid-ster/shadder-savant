@@ -968,6 +968,10 @@ struct Presenting {
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
+    /// The DLSS-G distortion field, kept while Frame Warp is on.
+    warp_field: Option<crate::framewarp::field::Field>,
+    /// The field could not be made or tagged: DLSS-G stays unwarped until resize.
+    field_refused: bool,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
@@ -1007,6 +1011,8 @@ impl Presenting {
             pictures: None,
             feature: None,
             refused: None,
+            warp_field: None,
+            field_refused: false,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
@@ -1708,12 +1714,27 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
 /// caller presents), which Streamline turns into the generated frames and
 /// this one, each shown at its time. A frame without inputs (a menu, the
 /// loading screen, one read back at once) has DLSS-G off for its present.
+// A field describes this frame's warp only. An unsuccessful warp can still
+// have recorded GPU work, but its output must never reach either picture.
+fn use_warped_picture(
+    path: Option<crate::framewarp::WarpPath>,
+    warped: bool,
+    recorded: bool,
+) -> bool {
+    use crate::framewarp::WarpPath;
+    warped && match path {
+        Some(WarpPath::FrameGeneration) => true,
+        Some(WarpPath::RotationField) => recorded,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1839,8 +1860,13 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    let has_ui_plane = !over.is_empty();
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
+    let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
+    let mut field = p.warp_field.take();
+    let mut field_recorded = false;
+    let mut field_failed = false;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
@@ -1857,7 +1883,7 @@ fn streamline_frame(
                 } else {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
                     crate::barriers::record_textures(list, &read);
-                    let fw_src = if crate::framewarp::with_fg_active() {
+                    let warped = path.and_then(|path| {
                         let fw_in = crate::framewarp::WarpFrameInputs {
                             depth: inputs.copies.depth.clone(),
                             depth_size: inputs.render,
@@ -1874,12 +1900,33 @@ fn streamline_frame(
                             window,
                             format,
                             &fw_in,
-                            true,
+                            path,
                         )
-                    } else {
-                        None
-                    };
-                    let copy_from = fw_src.as_ref().unwrap_or(&shown.texture);
+                    });
+                    let target = warped.as_ref().map(|warped| warped.target);
+                    // After the first warp explicitly write a zero field on
+                    // still frames. Never recycle the preceding rotation.
+                    if path == Some(crate::framewarp::WarpPath::RotationField)
+                        && (target.is_some() || field.is_some())
+                    {
+                        match crate::framewarp::field::Field::ensure(&mut field, &host.device, window) {
+                            Ok(()) => {
+                                field_recorded = field.as_ref().is_some_and(|f| {
+                                    f.record(list, &view, &target.unwrap_or(view), constants.mvec_scale)
+                                });
+                                field_failed = !field_recorded;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "frame warp: could not create the DLSS-G distortion field");
+                                field_failed = true;
+                            }
+                        }
+                    }
+                    let fw_src = warped
+                        .as_ref()
+                        .map(|warped| &warped.output)
+                        .filter(|_| use_warped_picture(path, target.is_some(), field_recorded));
+                    let copy_from = fw_src.unwrap_or(&shown.texture);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     list.CopyResource(kept, copy_from);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
@@ -1909,9 +1956,23 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            field.as_ref().filter(|_| field_recorded).map(|f| crate::streamline::Tag {
+                texture: &f.texture,
+                state: crate::framewarp::field::REST.0 as u32,
+                extent: extent(f.size[0], f.size[1]),
+            }),
         );
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    if field_recorded {
+        p.retire(Box::new(field.clone()));
+    }
+    if field_failed || (field_recorded && !tagged) {
+        p.field_refused = true;
+        tracing::warn!("frame warp: distortion field unavailable, leaving DLSS-G unwarped until resize");
+    } else if crate::framewarp::active() {
+        p.warp_field = field;
+    }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
@@ -2086,8 +2147,11 @@ pub(crate) fn before_resize() {
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
+        if let Some(p) = held(&SL_SIDE).as_mut() {
             p.wait();
+            // Resolution-dependent, and a refusal is only for this size.
+            p.warp_field = None;
+            p.field_refused = false;
         }
     }
     let mut presenting = held(&PRESENTING);
@@ -2171,7 +2235,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents, use_warped_picture};
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
@@ -2215,6 +2279,20 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn warped_picture_needs_a_field_on_the_rotation_path() {
+        use crate::framewarp::WarpPath::{FrameGeneration, RotationField};
+        // A failed warp never reaches either picture, however it was recorded.
+        assert!(!use_warped_picture(None, true, true));
+        assert!(!use_warped_picture(Some(RotationField), false, true));
+        assert!(!use_warped_picture(Some(FrameGeneration), false, true));
+        // The plain path may use the warped picture; the field path only when
+        // the matching distortion field was recorded.
+        assert!(use_warped_picture(Some(FrameGeneration), true, false));
+        assert!(!use_warped_picture(Some(RotationField), true, false));
+        assert!(use_warped_picture(Some(RotationField), true, true));
     }
 
     #[test]
