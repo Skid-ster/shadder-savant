@@ -8,19 +8,23 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
 
+#[cfg(windows)]
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
+#[cfg(windows)]
 const CLSID_DXC_VALIDATOR: Guid = Guid(
     0x8ca3_e215,
     0xf728,
     0x4cf3,
     [0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1],
 );
+#[cfg(windows)]
 const IID_IDXC_VALIDATOR: Guid = Guid(
     0xa6e8_2bd2,
     0x1fd7,
@@ -30,6 +34,7 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
 
+#[cfg(windows)]
 type CreateInstance =
     unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
 
@@ -133,7 +138,15 @@ impl Validator {
         versions.pop()
     }
 
+    /// The COM validator requires a Windows loader. Host corpus tests
+    /// on Linux validate the resulting containers separately with dxv.
+    #[cfg(not(windows))]
+    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+        Err("dxil.dll validation requires Windows".into())
+    }
+
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(windows)]
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
         let name: Vec<u16> = path
             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
@@ -217,5 +230,31 @@ impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// This file itself: the portability contract below is about how it is
+    /// compiled, which a test on one host cannot otherwise observe.
+    const SOURCE: &str = include_str!("validator.rs");
+
+    /// The `dxil.dll` loader is Win32, so it must be Windows-only, with a
+    /// fallback that still builds (and fails at run time) elsewhere. Without
+    /// this the crate does not compile off Windows at all.
+    #[test]
+    fn the_windows_loader_is_gated_and_a_fallback_exists() {
+        assert!(
+            SOURCE.contains("#[cfg(windows)]\nuse windows_sys::Win32::System::LibraryLoader"),
+            "the Win32 loader import must be #[cfg(windows)]"
+        );
+        assert!(
+            SOURCE.contains("#[cfg(not(windows))]\n    pub fn load"),
+            "a non-Windows load() fallback must exist"
+        );
+        assert!(
+            SOURCE.contains("#[cfg(windows)]\n    pub fn load"),
+            "the real load() must be #[cfg(windows)]"
+        );
     }
 }
