@@ -105,6 +105,8 @@ mod widen_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
+mod const_fold;
+pub use const_fold::{ConstAssumption, ConstAssumptions, ConstKind, translate_with_const_assumptions};
 mod container;
 mod counted;
 mod f16native;
