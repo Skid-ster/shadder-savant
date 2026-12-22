@@ -64,7 +64,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=6))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -88,6 +88,7 @@ RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+RWTexture2D<float4> color_out : register(u5);
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -137,6 +138,12 @@ float clean_hit(float raw) {
 #endif
 }
 
+float clean_hdr(float v) {
+    // A colour DLSSD can use: no NaN/Inf, nothing negative, and below the
+    // half-float ceiling (larp-more-better `mask_combine.rs:77-80`).
+    return (isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0;
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -157,6 +164,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+    }
+    if ((flags & 4u) != 0u) {
+        float4 c = color_in[id.xy];
+        color_out[id.xy] = float4(clean_hdr(c.r), clean_hdr(c.g), clean_hdr(c.b), isfinite(c.a) ? saturate(c.a) : 1.0);
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -255,8 +266,23 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The typed format a shader can load and store for an HDR colour texture,
+/// or `None` when it cannot be sanitized (larp-more-better
+/// `mask_combine::sanitize_color_format`).
+fn sanitize_color_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_UNORM => DXGI_FORMAT_R16G16B16A16_UNORM,
+        _ => return None,
+    })
+}
+
+/// The views of one conversion: the six inputs' and the six outputs'.
+const VIEWS: u32 = 12;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -374,14 +400,16 @@ enum Guide {
     Normals,
     Hit,
     Reactive,
+    Color,
 }
 
 impl Guide {
-    fn format(self) -> DXGI_FORMAT {
+    fn format(self, color: DXGI_FORMAT) -> DXGI_FORMAT {
         match self {
             Guide::Albedo | Guide::Specular | Guide::Normals => FORMAT,
             Guide::Hit => HIT_FORMAT,
             Guide::Reactive => REACTIVE_FORMAT,
+            Guide::Color => color,
         }
     }
 }
@@ -395,6 +423,7 @@ struct Targets<T> {
     guides: [T; 3],
     hit: Option<T>,
     reactive: Option<T>,
+    color: Option<T>,
 }
 
 /// A conversion's outputs: the hit distance and the reactive mask only
@@ -405,14 +434,15 @@ pub(super) struct Outputs<T = ID3D12Resource> {
     pub normals: T,
     pub hit: Option<T>,
     pub reactive: Option<T>,
+    pub color: Option<T>,
 }
 
 /// This frame's targets from `held`, made with `make` where the size
-/// changed or an output `want`ed (hit distance, reactive mask) has none.
+/// changed or an output `want`ed (hit distance, reactive mask, colour) has none.
 fn fill<T: Clone, E>(
     held: &mut Option<Targets<T>>,
     size: [u32; 2],
-    want: [bool; 2],
+    want: [bool; 3],
     mut make: impl FnMut(Guide) -> Result<T, E>,
 ) -> Result<Outputs<T>, E> {
     // The old size's go first: the card need not hold both sizes at once.
@@ -420,7 +450,7 @@ fn fill<T: Clone, E>(
         Some(t) => held.insert(t),
         None => {
             let guides = [make(Guide::Albedo)?, make(Guide::Specular)?, make(Guide::Normals)?];
-            held.insert(Targets { size, guides, hit: None, reactive: None })
+            held.insert(Targets { size, guides, hit: None, reactive: None, color: None })
         }
     };
     if want[0] && t.hit.is_none() {
@@ -429,6 +459,9 @@ fn fill<T: Clone, E>(
     if want[1] && t.reactive.is_none() {
         t.reactive = Some(make(Guide::Reactive)?);
     }
+    if want[2] && t.color.is_none() {
+        t.color = Some(make(Guide::Color)?);
+    }
     let [albedo, specular, normals] = t.guides.clone();
     Ok(Outputs {
         albedo,
@@ -436,6 +469,7 @@ fn fill<T: Clone, E>(
         normals,
         hit: t.hit.clone().filter(|_| want[0]),
         reactive: t.reactive.clone().filter(|_| want[1]),
+        color: t.color.clone().filter(|_| want[2]),
     })
 }
 
@@ -489,10 +523,10 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     Ok(texture)
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
+fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 3], color_format: DXGI_FORMAT) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     fill(&mut held.0, size, want, |guide| {
-        let made = create_texture(device, size, guide.format());
+        let made = create_texture(device, size, guide.format(color_format));
         if made.is_ok() {
             tracing::info!(?size, ?guide, "Ray Reconstruction: guide texture made");
         }
@@ -511,7 +545,8 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
-    outputs: &[Option<&ID3D12Resource>; 5],
+    outputs: &[Option<&ID3D12Resource>; 6],
+    color_format: DXGI_FORMAT,
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -530,16 +565,25 @@ fn make_views(
         }
         let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
-        let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
-        device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
-        for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
+        let color_view = color.map_or(FORMAT, |c| {
+            let own = c.GetDesc().Format;
+            sanitize_color_format(own).unwrap_or(own)
+        });
+        device.CreateShaderResourceView(color, Some(&srv(color_view)), at(5));
+        for (i, (output, guide)) in outputs[..5].iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: guide.format(),
+                Format: guide.format(color_format),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
             device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
         }
+        let color_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: color_format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        device.CreateUnorderedAccessView(outputs[5], None, Some(&color_desc), at(6 + GUIDES.len()));
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
 }
@@ -547,9 +591,9 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool, sanitize_color: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit) | (u32::from(reactive) << 1) | (u32::from(sanitize_color) << 2);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -561,7 +605,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
 }
 
 /// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 6]) -> (SmallVec<[Texture; 6]>, SmallVec<[Texture; 6]>) {
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
@@ -578,12 +622,27 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
-    let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
+    // The colour copy is sanitized only when its format can be loaded and
+    // stored by a shader (larp-more-better `sanitize_color_format`).
+    // SAFETY: live D3D12 resource.
+    let color_format = color
+        .and_then(|c| sanitize_color_format(unsafe { c.GetDesc() }.Format))
+        .filter(|&f| crate::sharpen::usable(&host.device, f));
+    let sanitize_color = color.is_some() && super::color_sanitize() && color_format.is_some();
+    let color_format = color_format.unwrap_or(FORMAT);
+    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some(), sanitize_color], color_format)?;
+    let present = [
+        Some(&outputs.albedo),
+        Some(&outputs.specular),
+        Some(&outputs.normals),
+        outputs.hit.as_ref(),
+        outputs.reactive.as_ref(),
+        outputs.color.as_ref(),
+    ];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present, color_format);
+    let words = constants(render, view, hit.is_some(), color.is_some(), sanitize_color);
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -677,18 +736,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_twelve_views_a_slot() {
+        assert_eq!(VIEWS, 12);
+        assert_eq!(ring_descriptors(RING_SLOTS), 12 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 24 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 12 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 12 * 32);
     }
 
     #[test]
@@ -784,11 +843,50 @@ mod tests {
         want: [bool; 2],
         made: &mut Vec<Guide>,
     ) -> Outputs<(Guide, u32)> {
-        fill(held, size, want, |g| {
+        fill(held, size, [want[0], want[1], false], |g| {
             made.push(g);
             Ok::<_, ()>((g, made.len() as u32))
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_wanted_colour_target_is_made_once_and_kept() {
+        let (mut held, mut made) = (None, Vec::new());
+        let mut run = |made: &mut Vec<Guide>, want: [bool; 3]| {
+            fill(&mut held, [8, 8], want, |g| {
+                made.push(g);
+                Ok::<_, ()>((g, made.len() as u32))
+            })
+            .unwrap()
+        };
+        let first = run(&mut made, [false, false, true]);
+        assert_eq!(made, [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Color]);
+        assert!(first.color.is_some());
+        let unasked = run(&mut made, [false, false, false]);
+        assert!(unasked.color.is_none(), "not bound when not asked");
+        let again = run(&mut made, [false, false, true]);
+        assert_eq!(made.len(), 4, "nothing made again");
+        assert_eq!(again.color, first.color);
+    }
+
+    #[test]
+    fn a_typeless_hdr_colour_is_sanitized_as_its_typed_format() {
+        assert_eq!(sanitize_color_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(sanitize_color_format(DXGI_FORMAT_R11G11B10_FLOAT), Some(DXGI_FORMAT_R11G11B10_FLOAT));
+        assert_eq!(sanitize_color_format(DXGI_FORMAT_R32G32B32A32_FLOAT), Some(DXGI_FORMAT_R32G32B32A32_FLOAT));
+        assert_eq!(sanitize_color_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(sanitize_color_format(DXGI_FORMAT_R32_FLOAT), None);
+    }
+
+    #[test]
+    fn the_colour_sanitize_flag_is_bit_two_of_the_constants() {
+        let flags = |sanitize| constants([8, 8], None, false, false, sanitize)[15];
+        assert_eq!(flags(false) & 4, 0);
+        assert_eq!(flags(true) & 4, 4);
+        // The hit (bit 0) and reactive (bit 1) flags keep their places.
+        assert_eq!(constants([8, 8], None, true, true, false)[15], 3);
+        assert_eq!(constants([8, 8], None, true, true, true)[15], 7);
     }
 
     #[test]
@@ -839,6 +937,19 @@ mod tests {
         }
         assert_eq!(clean(3.5), 3.5);
         assert_eq!(clean(-2.0), -2.0);
+    }
+
+    #[test]
+    fn the_colour_copy_to_dlssd_is_sanitized() {
+        let colour = block_after("if ((flags & 4u) != 0u) {");
+        assert!(colour.contains("clean_hdr(c.r)"), "the HDR colour copy is clamped");
+        assert!(SOURCE.contains("(isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0"));
+        let clean = |v: f32| if v.is_finite() && v > 0.0 { v.min(65000.0) } else { 0.0 };
+        for raw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(clean(raw), 0.0, "{raw} is not a colour");
+        }
+        assert_eq!(clean(1.0e30), 65000.0);
+        assert_eq!(clean(2.0), 2.0);
     }
 
     #[test]

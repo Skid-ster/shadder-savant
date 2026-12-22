@@ -392,6 +392,15 @@ fn hit_filter() -> bool {
     *ON.get_or_init(|| env_flag("LARP_RR_HIT_FILTER") == Some(true))
 }
 
+/// `LARP_RR_SANITIZE_COLOR` (default off): DLSSD's Color input is the convert
+/// pass's clamped copy of the title colour (non-finite and negative to 0, at
+/// most 65000) instead of the title colour itself (larp-more-better
+/// `mask_combine.rs:77-80`).
+fn color_sanitize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_SANITIZE_COLOR") == Some(true))
+}
+
 fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;
@@ -465,6 +474,7 @@ pub(crate) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    pub color: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
@@ -604,8 +614,9 @@ pub(crate) fn gather(
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        // The hit distance, reactive mask and colour copy are made only where
+        // their input is.
+        let convert::Outputs { albedo, specular, normals, hit, reactive, color } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -613,6 +624,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
+            color,
             specular_mv,
             packed: true,
             converted: true,
@@ -652,6 +664,7 @@ pub(crate) fn gather(
         roughness,
         hit,
         reactive: None,
+        color: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
