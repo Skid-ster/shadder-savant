@@ -375,6 +375,23 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
+/// `LARP_RR_HIT_SANITIZE` (default on): keeps every finite hit distance and
+/// replaces a non-finite one (and a magnitude R16F cannot hold) with 0. Only
+/// values that were never a distance change, so the default is
+/// behaviour-preserving.
+fn hit_sanitize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_HIT_SANITIZE") != Some(false))
+}
+
+/// `LARP_RR_HIT_FILTER` (default off): larp-more-better's hit semantics,
+/// `abs()` clamped to [0.05, 1000] with sky misses at 1000
+/// (`rrdecode.rs:149-266`).
+fn hit_filter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_HIT_FILTER") == Some(true))
+}
+
 fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;

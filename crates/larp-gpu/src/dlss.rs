@@ -1288,6 +1288,16 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// Whether the NGX create flags carry `DLSS_AUTO_EXPOSURE`: the Super
+/// Resolution contract only. Ray Reconstruction runs its own internal
+/// auto-exposure and must be created without the flag, with the title's
+/// ExposureTexture bound when it has one and NULL when it has not
+/// (larp-more-better `resolve_exposure_contract`, `dlss.rs:4374-4392`;
+/// Streamline `dlss_dEntry.cpp`).
+fn wants_auto_exposure(auto_exposure: bool, packed: Option<bool>) -> bool {
+    auto_exposure && packed.is_none()
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -1319,7 +1329,7 @@ fn make_feature(
     if ctx.flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
-    if auto_exposure {
+    if wants_auto_exposure(auto_exposure, packed) {
         flags |= DLSS_AUTO_EXPOSURE;
     }
     map.set_u32(c"CreationNodeMask", 1);
@@ -2168,6 +2178,16 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
         assert_eq!(sanitize_pre_exposure(0.25), 0.25);
         assert_eq!(sanitize_pre_exposure(4.0), 4.0);
+    }
+
+    #[test]
+    fn ray_reconstruction_is_never_created_with_auto_exposure() {
+        // RR2 exposes internally: the create flag is SR's contract only
+        // (larp-more-better `resolve_exposure_contract`).
+        assert!(!super::wants_auto_exposure(true, Some(true)));
+        assert!(!super::wants_auto_exposure(true, Some(false)));
+        assert!(super::wants_auto_exposure(true, None));
+        assert!(!super::wants_auto_exposure(false, None));
     }
 
     /// Each mode's render width on the title's grid, at the common output

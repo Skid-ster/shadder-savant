@@ -29,6 +29,8 @@ pub(super) struct Kinds {
     pub rough_channel: u32,
     pub gloss: bool,
     pub specular: u32,
+    pub hit_sanitize: bool,
+    pub hit_filter: bool,
 }
 
 impl Kinds {
@@ -42,16 +44,20 @@ impl Kinds {
                 Specular::F0 => 1,
                 Specular::F0Squared => 2,
             },
+            hit_sanitize: super::hit_sanitize(),
+            hit_filter: super::hit_filter(),
         }
     }
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define HIT_SANITIZE {}\n#define HIT_FILTER {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
+            u32::from(self.hit_sanitize),
+            u32::from(self.hit_filter),
             UNWRITTEN
         )
     }
@@ -116,6 +122,21 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
+float clean_hit(float raw) {
+#if HIT_FILTER
+    float d = abs(raw);
+    return (isfinite(raw) && d > 0.001) ? ((d >= 9999.0) ? 1000.0 : clamp(d, 0.05, 1000.0)) : 0.0;
+#else
+#if HIT_SANITIZE
+    // R16F overflows to +Inf past 65504: a finite raw value there is as
+    // poisonous to DLSSD as a NaN. Every value that fits is kept as it was.
+    return isfinite(raw) ? clamp(raw, -65504.0, 65504.0) : 0.0;
+#else
+    return raw;
+#endif
+#endif
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -125,7 +146,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        if (hit_size.x > 0u && hit_size.y > 0u) {
+            hit_out[id.xy] = clean_hit(hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)]);
+        } else {
+            hit_out[id.xy] = 0.0;
+        }
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -613,8 +638,9 @@ mod tests {
         // A frame without the input binds a null view for the optional target:
         // the shader writes it only under its flag.
         for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] =")] {
-            assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
-            assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
+            let block = block_after(flag);
+            assert!(block.contains(write), "`{write}` sits under `{flag}`");
+            assert_eq!(block.matches(write).count(), SOURCE.matches(write).count(), "`{write}` only under `{flag}`");
         }
     }
 
@@ -797,5 +823,29 @@ mod tests {
         let third = fill_counted(&mut held, [2560, 1440], [true, false], &mut made);
         assert_eq!(made.last(), Some(&Guide::Hit), "the hit target of the old size went with it");
         assert_ne!(third.hit, first.hit);
+    }
+
+    #[test]
+    fn hit_distance_never_reaches_dlssd_as_a_non_finite() {
+        // lmb rrdecode.rs:149-266 guards the hit guide; a raw value that is
+        // not a distance (NaN/Inf, or beyond R16F's 65504) must not be copied.
+        let hit = block_after("if ((flags & 1u) != 0u) {");
+        assert!(hit.contains("clean_hit("), "the hit guide goes through clean_hit");
+        assert!(!hit.contains("hit_out[id.xy] = hit_in["), "no raw copy");
+        assert!(SOURCE.contains("isfinite(raw) ? clamp(raw, -65504.0, 65504.0) : 0.0"));
+        let clean = |raw: f32| if raw.is_finite() { raw.clamp(-65504.0, 65504.0) } else { 0.0 };
+        for raw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e30, -1.0e30] {
+            assert!(clean(raw).is_finite(), "{raw} -> {}", clean(raw));
+        }
+        assert_eq!(clean(3.5), 3.5);
+        assert_eq!(clean(-2.0), -2.0);
+    }
+
+    #[test]
+    fn the_hit_flags_are_in_the_shader_defines() {
+        let kinds = Kinds { oct24: true, rough_channel: 0, gloss: true, specular: 2, hit_sanitize: true, hit_filter: false };
+        let defines = kinds.defines();
+        assert!(defines.contains("#define HIT_SANITIZE 1"));
+        assert!(defines.contains("#define HIT_FILTER 0"));
     }
 }
