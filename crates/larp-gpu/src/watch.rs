@@ -538,13 +538,296 @@ fn trim_found(found: &mut Vec<usize>, stale: &mut u32) {
     }
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
+/// Ranges of one submission closer than this are asked about together
+/// before the cost model is warm: walking the pages between them costs less
+/// than another kernel call (a call that resets written pages costs 30-70
+/// microseconds whatever the range). [`askcost`] may shorten it.
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// What one kernel asking costs, fitted from the askings themselves, and the
+/// gap over which two pieces of one submission are asked together
+/// (`LARP_ASK_JOIN_COST=1`; off by default: the fixed [`AHEAD_GAP`]).
+///
+/// A `GetWriteWatch(RESET)` call costs a part that does not depend on the
+/// range (the call, the address space's lock, the flush of the translation
+/// caches when it resets anything), a part per 64 KiB page it walks, and a
+/// part per 4 KiB page it finds written and resets. Two pieces `g` pages
+/// apart asked as one cost `g` pages' walk more, and the written pages of the
+/// gap; asked apart, one call more. So they are joined while
+/// `g * (walk + found * written_per_page) < call`.
+///
+/// The three parts are fitted by least squares to every successful asking
+/// made while the switch is on, old askings weighing less and less (the
+/// title's memory changes as it plays). Until enough askings are in, the
+/// fixed gap stands. The gap is only ever shortened from the fixed one, so
+/// this can order one asking's ranges differently but never ask over more of
+/// a gap than today.
+mod askcost {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The fitted cost of one asking, in nanoseconds: `call + walk * pages
+    /// walked (64 KiB) + found * pages found written (4 KiB)`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Cost {
+        pub call: f64,
+        pub walk: f64,
+        pub found: f64,
+        /// 4 KiB pages found written per 64 KiB page walked.
+        pub written: f64,
+    }
+
+    /// Sums of the normal equations of the fit, each decayed by [`DECAY`] per
+    /// sample: `t ~ call + walk * p + found * f`.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Model {
+        n: f64,
+        p: f64,
+        f: f64,
+        pp: f64,
+        pf: f64,
+        ff: f64,
+        t: f64,
+        tp: f64,
+        tf: f64,
+        samples: u64,
+    }
+
+    /// The weight an asking keeps per later asking: some 2,000 askings (a few
+    /// seconds of play) make the fit.
+    const DECAY: f64 = 1.0 - 1.0 / 2048.0;
+
+    /// Askings before the fit is used.
+    const WARM: u64 = 256;
+
+    /// Before the fit (and the bounds it is held to): 40 us a call (the 30-70
+    /// microseconds the notes give), 0.1 us a page walked, 1.4 us a page
+    /// reset.
+    const DEFAULT: Cost = Cost { call: 40_000.0, walk: 100.0, found: 1_400.0, written: 0.0 };
+
+    impl Model {
+        pub(super) const fn new() -> Model {
+            Model { n: 0.0, p: 0.0, f: 0.0, pp: 0.0, pf: 0.0, ff: 0.0, t: 0.0, tp: 0.0, tf: 0.0, samples: 0 }
+        }
+
+        /// One asking: `pages` 64 KiB pages walked, `found` 4 KiB pages found
+        /// written, `ns` nanoseconds.
+        pub(super) fn sample(&mut self, pages: u64, found: u64, ns: u64) {
+            let (p, f, t) = (pages as f64, found as f64, ns as f64);
+            let d = DECAY;
+            self.n = self.n * d + 1.0;
+            self.p = self.p * d + p;
+            self.f = self.f * d + f;
+            self.pp = self.pp * d + p * p;
+            self.pf = self.pf * d + p * f;
+            self.ff = self.ff * d + f * f;
+            self.t = self.t * d + t;
+            self.tp = self.tp * d + t * p;
+            self.tf = self.tf * d + t * f;
+            self.samples += 1;
+        }
+
+        pub(super) fn samples(&self) -> u64 {
+            self.samples
+        }
+
+        /// The join gap this model gives: the fixed one until the fit is warm,
+        /// then the widest gap whose walk costs less than a call more.
+        pub(super) fn gap(&self, fixed: usize) -> usize {
+            if self.samples < WARM {
+                return fixed;
+            }
+            self.cost().gap(fixed)
+        }
+
+        /// The fit, held to sane bounds; [`DEFAULT`] before [`WARM`] askings
+        /// or when the askings do not tell the parts apart.
+        pub(super) fn cost(&self) -> Cost {
+            if self.samples < WARM || self.n <= 0.0 {
+                return DEFAULT;
+            }
+            let written = if self.p > 0.0 { self.f / self.p } else { 0.0 };
+            // [n p f; p pp pf; f pf ff] x = [t tp tf]
+            let m = [[self.n, self.p, self.f], [self.p, self.pp, self.pf], [self.f, self.pf, self.ff]];
+            let r = [self.t, self.tp, self.tf];
+            let det = det3(m);
+            let fallback = Cost { written, ..DEFAULT };
+            if !det.is_finite() || det.abs() < 1e-9 * (self.n * self.pp * self.ff).abs().max(1e-30) {
+                // All askings alike: their mean time as the call's.
+                return Cost { call: (self.t / self.n).clamp(1_000.0, 2_000_000.0), ..fallback };
+            }
+            let solve = |col: usize| {
+                let mut mm = m;
+                for (row, value) in mm.iter_mut().zip(r) {
+                    row[col] = value;
+                }
+                det3(mm) / det
+            };
+            let (call, walk, found) = (solve(0), solve(1), solve(2));
+            if !(call.is_finite() && walk.is_finite() && found.is_finite()) {
+                return fallback;
+            }
+            Cost {
+                call: call.clamp(1_000.0, 2_000_000.0),
+                walk: walk.clamp(0.0, 50_000.0),
+                found: found.clamp(0.0, 50_000.0),
+                written,
+            }
+        }
+    }
+
+    fn det3(m: [[f64; 3]; 3]) -> f64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+
+    impl Cost {
+        /// The widest gap, in 64 KiB pages, whose walk (and the written pages
+        /// found in it) costs less than a call more; at most `most`.
+        pub(super) fn gap(&self, most: usize) -> usize {
+            let per_page = self.walk + self.found * self.written;
+            if per_page <= 0.0 {
+                return most;
+            }
+            let gap = (self.call / per_page).floor();
+            if gap >= most as f64 { most } else { gap.max(0.0) as usize }
+        }
+    }
+
+    /// The askings' cost model shared by every thread that asks; [`sample`]
+    /// adds one, [`gap`] reads the join gap.
+    static MODEL: Mutex<Model> = Mutex::new(Model::new());
+
+    /// The fitted gap, refitted every 64 askings (read lock-free in between).
+    static GAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// Whether the gap comes from the fit (`LARP_ASK_JOIN_COST=1`).
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_ASK_JOIN_COST").is_some_and(|v| v == "1"))
+    }
+
+    /// One asking: `pages` walked, `found` written, `ns`.
+    pub(super) fn sample(pages: u64, found: u64, ns: u64) {
+        if !on() {
+            return;
+        }
+        let mut model = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+        model.sample(pages, found, ns);
+        if model.samples() >= WARM && model.samples().is_multiple_of(64) {
+            GAP.store(model.gap(super::AHEAD_GAP), Ordering::Relaxed);
+        }
+    }
+
+    /// The gap to join pieces over: the fit's, or `fixed` before it.
+    pub(super) fn gap(fixed: usize) -> usize {
+        if !on() {
+            return fixed;
+        }
+        match GAP.load(Ordering::Relaxed) {
+            usize::MAX => fixed,
+            gap => gap,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_fit_finds_the_three_parts_of_an_askings_cost() {
+            let mut model = Model::new();
+            // 30 us a call, 0.2 us a page walked, 1.5 us a page reset.
+            for i in 0..4000u64 {
+                let pages = 1 + (i * 37) % 300;
+                let found = (i * 13) % 50;
+                let ns = 30_000 + 200 * pages + 1_500 * found;
+                model.sample(pages, found, ns);
+            }
+            let cost = model.cost();
+            assert!((cost.call - 30_000.0).abs() < 50.0, "{cost:?}");
+            assert!((cost.walk - 200.0).abs() < 1.0, "{cost:?}");
+            assert!((cost.found - 1_500.0).abs() < 2.0, "{cost:?}");
+        }
+
+        #[test]
+        fn before_enough_askings_the_defaults_stand() {
+            let mut model = Model::new();
+            for _ in 0..WARM - 1 {
+                model.sample(10, 1, 50_000);
+            }
+            assert_eq!(model.cost(), DEFAULT);
+            // The default fit gives the fixed gap back: 40 us a call over a
+            // 0.1 us page is 400 pages, more than the 128 the fixed gap is.
+            assert_eq!(DEFAULT.gap(super::super::AHEAD_GAP), super::super::AHEAD_GAP);
+        }
+
+        #[test]
+        fn a_dear_walk_shortens_the_join_gap() {
+            let dear = Cost { call: 40_000.0, walk: 2_000.0, found: 0.0, written: 0.0 };
+            assert_eq!(dear.gap(128), 20);
+            // A dearer reset in written memory shortens it further.
+            let written = Cost { found: 1_400.0, written: 1.0, ..dear };
+            assert!(written.gap(128) < dear.gap(128));
+            // A walk that costs nothing keeps the fixed gap as the most.
+            let free = Cost { call: 1_000.0, walk: 0.0, found: 0.0, written: 0.0 };
+            assert_eq!(free.gap(128), 128);
+        }
+
+        /// The whole decision: before the fit the fixed gap stands; once the
+        /// askings show a dear walk it comes out shorter. This is what fails
+        /// if the gap is left fixed.
+        #[test]
+        fn the_model_shortens_the_fixed_gap_once_warm() {
+            let mut model = Model::new();
+            assert_eq!(model.gap(128), 128);
+            for i in 0..WARM {
+                let pages = 1 + (i * 37) % 300;
+                let found = (i * 13) % 50;
+                // 40 us a call, 2 us a page walked, 1.4 us a page reset.
+                model.sample(pages, found, 40_000 + 2_000 * pages + 1_400 * found);
+            }
+            assert!(model.gap(128) < 128, "{:?}", model.cost());
+        }
+
+        #[test]
+        fn alike_askings_give_their_mean_as_the_call() {
+            let mut model = Model::new();
+            for _ in 0..1000 {
+                model.sample(4, 0, 60_000);
+            }
+            let cost = model.cost();
+            assert!((cost.call - 60_000.0).abs() < 1.0, "{cost:?}");
+        }
+    }
+}
+
+/// The groups of `pieces` (sorted) asked together: consecutive pieces within
+/// `gap` pages of each other and within [`AHEAD_MAX`] of the group's first
+/// page. Groups hold two or more pieces; a piece alone is left to `writes`.
+fn ask_groups(pieces: &[(usize, usize)], gap: usize) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last.saturating_add(gap)
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        if k - i >= 2 {
+            groups.push(i..k);
+        }
+        i = k;
+    }
+    groups
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -593,22 +876,8 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     }
     pieces.sort_unstable();
     let mut covered = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        if k - i >= 2 {
-            ask_run(&pieces[i..k], &mut covered);
-        }
-        i = k;
+    for group in ask_groups(&pieces, askcost::gap(AHEAD_GAP)) {
+        ask_run(&pieces[group], &mut covered);
     }
     merge_page_intervals(&mut covered);
     if allow_singletons {
@@ -759,6 +1028,7 @@ fn query_write_watch_locked(
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let max_pages = last - first;
+    let began = askcost::on().then(std::time::Instant::now);
     let (failed, pages) = FOUND.with(|cell| {
         let (found, stale) = &mut *cell.borrow_mut();
         if found.len() < needed {
@@ -781,6 +1051,11 @@ fn query_write_watch_locked(
             },
             |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
         ) != 0;
+        if let (false, Some(began)) = (failed, began) {
+            // What the cost model learns from: pages walked, pages found
+            // written, nanoseconds in the kernel.
+            askcost::sample((last - first) as u64, count as u64, began.elapsed().as_nanos() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         calls::note(site, first, last, failed);
         #[cfg(not(feature = "diagnostics"))]
@@ -3948,5 +4223,94 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+
+    /// Whatever gap the cost model gives, the pieces of one submission are
+    /// grouped, never dropped or reordered: every group holds consecutive
+    /// pieces (two or more) and the groups partition the pieces that are not
+    /// alone. A shorter gap only makes the runs narrower.
+    #[test]
+    fn the_join_gap_changes_the_runs_not_their_covering() {
+        let pieces = [(0, 1), (2, 3), (100, 101), (102, 104), (500, 501)];
+        for gap in [0usize, 1, 8, 128] {
+            let groups = ask_groups(&pieces, gap);
+            let mut prev_end = 0;
+            for group in &groups {
+                assert!(group.len() >= 2);
+                assert!(group.start >= prev_end, "groups overlap or go backwards at gap {gap}");
+                prev_end = group.end;
+                let first = pieces[group.start].0;
+                let last = group.clone().map(|i| pieces[i].1).max().unwrap();
+                assert!(pieces[group.clone()].iter().all(|&(a, b)| a >= first && b <= last));
+                // Joined only where the walk between them is within the gap.
+                for i in group.start + 1..group.end {
+                    let reach = pieces[group.start..i].iter().map(|p| p.1).max().unwrap();
+                    assert!(pieces[i].0 <= reach.saturating_add(gap), "joined across more than the gap");
+                }
+            }
+        }
+        // 128 pages joins the two clusters into one run over the gap; 8
+        // leaves two runs and never walks the 96 pages between them.
+        let runs = |gap: usize| -> Vec<(usize, usize)> {
+            ask_groups(&pieces, gap)
+                .into_iter()
+                .map(|g| (pieces[g.start].0, g.map(|i| pieces[i].1).max().unwrap()))
+                .collect()
+        };
+        assert_eq!(runs(128), vec![(0, 104)]);
+        assert_eq!(runs(8), vec![(0, 3), (100, 104)]);
+        let walked = |runs: &[(usize, usize)]| runs.iter().map(|&(a, b)| b - a).sum::<usize>();
+        assert!(walked(&runs(8)) < walked(&runs(128)));
+    }
+
+    /// Joining two distant pieces into one asking, or asking them apart, sees
+    /// the same written pages: the journal is per page, and an asking records
+    /// every page the kernel reports for the range it walked.
+    #[test]
+    fn a_joined_asking_sees_the_same_pages_as_separate_ones() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // `MEM_WRITE_WATCH` lives in `Win32::System::SystemServices` in
+        // windows-sys 0.61, whose feature this crate does not enable.
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let span = 130 * PAGE;
+        // SAFETY: reserves and commits write-watched memory, freed below.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                span,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(base != 0, "VirtualAlloc(MEM_WRITE_WATCH) failed");
+        let first = base / PAGE;
+        let last = first + 130;
+        journal_clear_range(first, last);
+        let pages = [first, last - 1];
+        let touch = |page: usize| {
+            // SAFETY: page lies in the allocation above.
+            unsafe { std::ptr::write_volatile((page * PAGE) as *mut u8, 1) };
+        };
+        let read_pages = |v: &[(usize, u64)]| v.iter().map(|&(p, _)| p).collect::<Vec<_>>();
+
+        touch(pages[0]);
+        touch(pages[1]);
+        assert!(ask_kernel(first, last));
+        let joined = read_pages(&journal_read_range(first, last));
+
+        journal_clear_range(first, last);
+        touch(pages[0]);
+        touch(pages[1]);
+        assert!(ask_kernel(first, first + 1));
+        assert!(ask_kernel(last - 1, last));
+        let separate = read_pages(&journal_read_range(first, last));
+
+        assert_eq!(joined, pages.to_vec());
+        assert_eq!(separate, joined);
+        // SAFETY: the allocation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
