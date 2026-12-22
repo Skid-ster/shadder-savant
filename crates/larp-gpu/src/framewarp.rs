@@ -18,6 +18,8 @@ use windows::core::Interface;
 use crate::dlssfg::View;
 use crate::host::Host;
 
+mod margin;
+
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const NGX_FEATURE_LATEWARP: i32 = 15;
 
@@ -62,6 +64,25 @@ static WITH_FG: AtomicBool = AtomicBool::new(false);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+
+/// Default mirrored margin per edge, in output pixels (`LARP_FRAME_WARP_EDGE_PAD`).
+const DEFAULT_EDGE_PAD: u32 = 96;
+
+fn margin_pixels(value: Option<&str>) -> u32 {
+    // Output pixels per edge (96 unless set; 0 disables), aligned to whole
+    // compute groups. A value that is not a whole number keeps the default.
+    value
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_EDGE_PAD)
+        .min(256)
+        / 8
+        * 8
+}
+
+fn edge_pad() -> u32 {
+    static PAD: OnceLock<u32> = OnceLock::new();
+    *PAD.get_or_init(|| margin_pixels(std::env::var("LARP_FRAME_WARP_EDGE_PAD").ok().as_deref()))
+}
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -1287,6 +1308,7 @@ pub(crate) struct WarpFrameInputs {
 }
 
 struct FrameWarpEngine {
+    margin: margin::Margin,
     ngx: Option<NgxLatewarpState>,
     ngx_tried: bool,
     output: Option<ID3D12Resource>,
@@ -1303,6 +1325,7 @@ unsafe impl Send for FrameWarpEngine {}
 impl FrameWarpEngine {
     fn new() -> Self {
         Self {
+            margin: margin::Margin::default(),
             ngx: None,
             ngx_tried: false,
             output: None,
@@ -1362,6 +1385,7 @@ impl FrameWarpEngine {
     }
 
     fn before_resize(&mut self) {
+        self.margin.before_resize();
         if let Some(ref mut ngx) = self.ngx {
             ngx.release_feature();
         }
@@ -1512,19 +1536,31 @@ pub(crate) fn record_warp(
         }
     }
 
-    let ok = eng.ngx.as_mut().is_some_and(|ngx| {
-        ngx.evaluate(
-            list,
-            hudless_tex,
-            &inputs.depth,
-            &output,
-            out_size,
-            inputs.depth_size,
-            inputs.depth_inverted,
-            &target_view,
-            &inputs.view,
-        )
-    });
+    // Mirrored borders first: a recorded margin pass owns this list even on
+    // failure, so only a pass that recorded nothing falls back to the plain warp.
+    let pad = edge_pad();
+    let padded = if pad == 0 {
+        None
+    } else {
+        eng.margin
+            .record(host, list, hudless_tex, &output, inputs, &target_view, pad)
+    };
+    let ok = match padded {
+        Some(ok) => ok,
+        None => eng.ngx.as_mut().is_some_and(|ngx| {
+            ngx.evaluate(
+                list,
+                hudless_tex,
+                &inputs.depth,
+                &output,
+                out_size,
+                inputs.depth_size,
+                inputs.depth_inverted,
+                &target_view,
+                &inputs.view,
+            )
+        }),
+    };
 
     // SAFETY: restore states so caller finds `hudless_tex` in `hudless_state` and `output` in `COPY_SOURCE`.
     unsafe {
@@ -1576,7 +1612,9 @@ pub(crate) fn record_warp(
 mod tests {
     use super::*;
 
-    fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
+    // `pub(super)` only so the margin submodule's tests can share it, as in
+    // vodka's tree; no test body changes.
+    pub(super) fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
         let base = View {
             to_world: [
                 [1.0, 0.0, 0.0, 0.0],
