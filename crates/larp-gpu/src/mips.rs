@@ -1938,6 +1938,25 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// For the stall experiment (`crate::stabviz`): the names dropped in the
+    /// last frames, to tell a kept texture asked for again from one never
+    /// seen. None until asked for.
+    recent: Option<crate::stabviz::RecentDrops>,
+}
+
+/// Frames a dropped texture's name is remembered, for the stall
+/// experiment's churn count (`crate::stabviz`): a texture asked for again
+/// within them was dropped under the budget and uploaded again.
+const CHURN_FRAMES: u64 = 120;
+
+/// A name as one number for [`Store::recent`] (FNV-1a of its fields).
+fn name_key(name: &Name) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in [name.path, name.index, name.first] {
+        h ^= u64::from(v);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl Store {
@@ -1945,6 +1964,13 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        if crate::stabviz::on() && !self.by_name.contains_key(&name) {
+            let frame = crate::frame::current();
+            let recent = self.recent.get_or_insert_with(|| crate::stabviz::RecentDrops::new(1024, CHURN_FRAMES));
+            if recent.hit(frame, name_key(&name)) {
+                crate::stabviz::mip_churn();
+            }
+        }
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -2090,6 +2116,10 @@ impl Store {
     /// (counted): its bytes.
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
+        if crate::stabviz::on() {
+            let key = name_key(&name);
+            self.recent.get_or_insert_with(|| crate::stabviz::RecentDrops::new(1024, CHURN_FRAMES)).note(frame, key);
+        }
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));

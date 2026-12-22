@@ -8280,6 +8280,11 @@ impl Host {
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        if crate::stabviz::on() {
+            // SAFETY: a plain query.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            crate::stabviz::copy_sent(self.copy_sent.load(Ordering::Acquire).saturating_sub(done));
+        }
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -8326,6 +8331,11 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        if crate::stabviz::on() {
+            // SAFETY: a plain query.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            crate::stabviz::behind_wait(value.saturating_sub(done));
+        }
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -15274,6 +15284,7 @@ impl Meter {
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
+        crate::stabviz::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
