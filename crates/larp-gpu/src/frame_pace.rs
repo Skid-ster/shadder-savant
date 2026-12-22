@@ -11,9 +11,10 @@
 //! the intended schedule so timer error does not accumulate.
 //!
 //! Behind `LARP_FRAME_PACING`, default **off**: vodka defaults it on, but our
-//! existing clock path stays identical until the flag is set. This module is
-//! not yet called from [`crate::frame`]; [`Pacer::arrived`] and
-//! [`Pacer::released`] are the hook pair for the blocking flip.
+//! existing clock path stays identical until the flag is set. [`crate::frame`]
+//! consults it for the blocking flip only: [`Pacer::arrived`] before the wait
+//! (its hold extends the wait, never past the caller's limit) and
+//! [`Pacer::released`] after a successful one.
 
 #![allow(dead_code)]
 

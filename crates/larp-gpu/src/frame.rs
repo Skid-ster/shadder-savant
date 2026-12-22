@@ -14,12 +14,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::frame_pace;
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The blocking flip before Present: the only event the adaptive pacer
+/// (`LARP_FRAME_PACING`) feeds on (origin, vblank and flip are kinds 0, 1, 2).
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -70,6 +74,8 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// The adaptive flip pacer, touched only by a blocking flip's wait.
+static PACER: Mutex<Option<frame_pace::Pacer>> = Mutex::new(None);
 
 /// Target total FPS ceiling (including generated frames) when frame generation
 /// is active (`LARP_FG_FPS_CAP`, e.g. `30`, `40`, `60`; `0` or unset = off).
@@ -242,6 +248,32 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// Consult the adaptive pacer for one blocking flip. Returns the wait to
+/// sleep (the pacer's hold added, never past `limit`) and the pacer guard,
+/// released after a successful wait. Off, or for any other event, this is
+/// the wait unchanged and `now` is never called: no clock is read.
+fn pace_flip(
+    kind: u32,
+    now: impl FnOnce() -> Instant,
+    interval: Duration,
+    wait: Duration,
+    limit: Duration,
+) -> (Duration, Option<std::sync::MutexGuard<'static, Option<frame_pace::Pacer>>>) {
+    // Only the blocking flip: not a poll (a time-out shorter than a tick),
+    // and not a wait that will time out.
+    if kind != FLIP || !frame_pace::enabled() || limit < interval || wait > limit {
+        return (wait, None);
+    }
+    let Ok(mut pacer) = PACER.try_lock() else {
+        return (wait, None);
+    };
+    let title_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
+    let hold = pacer
+        .get_or_insert_with(frame_pace::Pacer::default)
+        .arrived(now(), title_us);
+    (hold.map_or(wait, |hold| wait.max(hold.min(limit))), Some(pacer))
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -290,6 +322,11 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    // The adaptive pacer (LARP_FRAME_PACING, default off) may hold a
+    // blocking flip for part of the rest of its interval, never past the
+    // caller's limit. Off, this changes nothing and reads no clock.
+    let (held, mut pace) = pace_flip(kind, Instant::now, interval, wait, limit);
+    wait = held;
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -298,6 +335,11 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         sleep_then_spin(wait);
+        if let Some(mut pacer) = pace.take() {
+            if let Some(pacer) = pacer.as_mut() {
+                pacer.released(Instant::now());
+            }
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if let Some(target) = target {
             let now = Instant::now();
@@ -389,6 +431,60 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    /// A blocking flip is held for the pacer's requested time, never past
+    /// the caller's limit, and only the flip is paced.
+    #[test]
+    fn the_flip_wait_is_held_by_the_pacer_within_its_limit() {
+        frame_pace::set(true);
+        // Teach the pacer from releases 60 ms apart at a 60 Hz title
+        // interval: it engages at its 50 ms floor (frame_pace's own tests
+        // drive the same sequence).
+        let mut now = Instant::now();
+        {
+            let mut pacer = PACER.lock().unwrap_or_else(|e| e.into_inner());
+            let p = pacer.get_or_insert_with(Default::default);
+            p.released(now);
+            for _ in 0..36 {
+                now += Duration::from_micros(60_000);
+                p.arrived(now, 16_667);
+                p.released(now);
+            }
+            assert!(p.holding());
+        }
+        // The next flip arrives 20 ms after that release: the pacer asks for
+        // the remaining 30 ms of its interval.
+        let flip = now + Duration::from_micros(20_000);
+        let wait = Duration::from_millis(5);
+        let (capped, first) = pace_flip(FLIP, || flip, SIXTIETH, wait, Duration::from_millis(25));
+        assert_eq!(capped, Duration::from_millis(25));
+        drop(first);
+        // A poll (a time-out shorter than a tick) is not paced.
+        let (poll, _) = pace_flip(FLIP, || flip, SIXTIETH, wait, Duration::from_millis(10));
+        assert_eq!(poll, wait);
+        let (held, second) = pace_flip(FLIP, || flip, SIXTIETH, wait, Duration::from_millis(100));
+        assert_eq!(held, Duration::from_micros(30_000));
+        let (origin, third) = pace_flip(ORIGIN, || flip, SIXTIETH, wait, Duration::from_millis(100));
+        assert_eq!(origin, wait);
+        assert!(third.is_none());
+        if let Some(mut pacer) = second {
+            if let Some(p) = pacer.as_mut() {
+                p.released(Instant::now());
+            }
+        }
+        // Off, the flip is left exactly as it was: not even a clock read.
+        frame_pace::set(false);
+        let (off, none) = pace_flip(
+            FLIP,
+            || panic!("the pacer read the clock while off"),
+            SIXTIETH,
+            wait,
+            Duration::from_millis(100),
+        );
+        assert_eq!(off, wait);
+        assert!(none.is_none());
+        PACER.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     #[test]
