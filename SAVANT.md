@@ -106,6 +106,11 @@ only to our engine.
 | `13ef259` | Darner screen-pass split (`bf9947d`): the queue premise was wrong - unread indirect dispatches already run as the title made them (`draw.rs:8035-8043` + `indirect.rs:787-800`: `bounded` returns `Some(Unread)` for unknown hashes, so `parts` is `None` and one `ExecuteIndirect` is recorded). The genuinely missing piece is `bf9947d`'s six-hash `OVER` mitigation for screen-sized passes: `SCREEN_PASSES` (`indirect.rs:612-619`), flag `LARP_SPLIT_SCREEN_PASSES` (**default OFF**, read at `:626`), `bounded_with` (`:795-799`). Anti-dup: a sorted-set diff of our `OVER` (`:633-645`) against upstream's 11+6 shows exactly six additions, no removals, and none exists on the split path (two appear only in `GUARDED`, a clamp guard) | red: left `Some(Unread)` right `None`; green indirect 11 passed (lead re-verified); **honest limitation**: Darner's source was unreachable this run (no URL in `fork-darner.md`, clone gone), so the upstream hunk comes from `patch-unread-indirect.md`; **in-game A/B pending** |
 | `2aeb5f0` | shader purity fix: `Global::is_constant_table()` = `init.is_some() && !private`, used by the load effect at `opt.rs:3353` (the only site - no `in_constant_table`/`in_bounds_constant` here). `private_global` sets an initializer AND `private` (`bitcode.rs:720-727`) and is stored to (loop phi slots, `loops.rs:337`), so classifying its load `Pure` let LICM (`REUSE` -> `hoist_loop_invariant`, `opt.rs:6109`) hoist it out of a loop that stores to it. Idea from LarpCity `51f8112` (#436), found by the ecosystem scout | **red first**: `a_private_global_load_is_not_hoisted_out_of_a_loop_that_stores_to_it` (`opt.rs:13366`) failed left 0 right 1 (the load left the loop); green after the predicate; larp-shader suite 197 passed; only the known `llvm_names` corpus test fails (external LLVM corpus absent) |
 | `5504ea1` | copy-queue stall instrumentation (`stab-copyqueue-experiment.md`): code coupling first - `Host::behind_copies` waits for the copy fence on the host queue (`host.rs:8310-8330`), `residency::execute` -> `gate` puts a wait on the COPY queue for every pending texture-residency fence before each copy `ExecuteCommandLists` (`residency.rs:154-193`), and the texture side is budget-driven (`mips.rs:2021-2060` trim, `cardmem.rs:335-420` pressure, compaction `mips.rs:2229-2264`, `2456-2547`). Three explanations (H1 mip-eviction churn, H2 sparse-heap compaction, H3 copy-queue serialization; H1/H2 can feed H3) and the counters that distinguish them: copy-queue lag, host behind-copy waits + worst lag, kept-mip churn (dropped then re-asked within 120 frames), compaction moved/bytes, card used/target/budget + pressure level, window classification. **Default OFF** (`LARP_STAB_COUNTERS=1` read once, `stabviz.rs:38-41`), counter-only when on (`host.rs:8283-8288`, `8332-8339`, `15287`; `mips.rs:1944-1975`, `2118-2123`) | red first with stubs (5/6 failed) -> 6/6 pass; full suite 675 passed, 0 failed, 21 ignored (lead-verified); **in-game A/B specified, not run**: Control vs `LARP_COMPACT_TEXTURES=0` (H2) vs `--card-budget 5200` (H1), both orders, matched ruler, ADOPT only if p99 AND stall count improve by >=2x noise in both orders with us/draw not worse |
+| `aebe2e1` | mips content-index steps 1-2 (`plan-mips-content-index.md`, LarpCity `576de5a`): `Hosted::leaving()` (`texevents.rs:877`), a `StoreTexture` trait + `Store<T>` with a `ContentIndex` (`by_content`), and all mutations routed through `insert_entry`/`remove_entry` (`mips.rs:2047-2216`; find returns `T` `:2064`) | **plumbing only, behaviour identical**; red: `E0433 cannot find type ContentIndex` (`mips.rs:4138`); green mips 24 passed (lead re-verified), full suite 681 after one rerun (flakes in concurrently edited RR files); steps 3-6 remained |
+| `9950c30` | RR: no auto-exposure on RR (`wants_auto_exposure = auto_exposure && packed.is_none()`, `dlss.rs:1297`, used at the create-flag site `:1332`) and a clean hit guide (`hit_sanitize` default ON, `hit_filter` default OFF, `rr.rs:382`/`:390`; HLSL `clean_hit` `convert.rs:125-138` keeps finite in-range values, maps NaN/Inf/\|v\|>65504 to 0) | red: both tests failed with the fixes reverted; green suite 681 passed (lead re-verified); **unit tests check shader source and the CPU model only - they cannot run HLSL**; E1/E1b/E1c/E5 are the GPU evidence |
+| `fd50b11` | mips steps 3-4: `short_of_room` variant 3a (`mips.rs:2119`, `limit == 0 \|\| kept_bytes + adding > limit` - this lineage has no `pressure_need`/`Room`, so 3b would exceed steps 3-4), `has_usable_finer` (`:2102`), `drop_coarser_kept` (`:2159`), `enter_at` (`:2132`), `release_at` (`:2210`); copy/descriptor/store critical section and trim order unchanged | red: `E0599` no method `short_of_room`, then a stubbed `drop_coarser_kept` assertion `!store.by_name.contains_key(&coarse_kept)`; green mips 32 passed (lead re-verified), full suite 695; **needs an in-game corruption + VRAM check** (fast-drive scene, kept-mips and cardmem lines, pressure case - `impl-mips-content-index-2.md`) |
+| `deadd80` | RR patch 1B (`plan-rr-fixes.md`): a sanitized HDR colour copy for DLSSD - `rr/convert.rs` `clean_hdr` HLSL (`:141`, mirrors lmb `mask_combine.rs:77-80`), the `flags & 4u` clamped copy (`:168`), `sanitize_color_format` (`:272`), VIEWS 11->12 (`:285`), colour UAV at descriptor 11; `rr.rs` `color_sanitize()` (`:399`, `LARP_RR_SANITIZE_COLOR`) wired through the convert path (`:619`); NGX Color binds the copy when present (`dlss.rs:1857-1858`) | **default OFF** (shader root-constant bit 2, not a define); red: `the_colour_copy_to_dlssd_is_sanitized` failed (no `if ((flags & 4u) != 0u) {` in the shader); green `rr::` 33 passed, 1 ignored (lead re-verified), full suite 695 on the agent run (one unrelated mips flake passed on rerun); unit tests cannot run HLSL; in-game E1d (`LARP_RR_SANITIZE_COLOR=1`) after E6 localizes which layer is white |
+| `bfcb7d7` | size-bounded prune of the on-disk caches (`stab-disk-growth.md`): new `larp-pipeline/src/prune.rs` - `plan` (`:89`) takes whole files oldest-first by mtime until under budget, stops at the first entry modified at/after run start and skips `in_use`; `prune` (`:124`) walks the dir, keeps files another process holds, cleans empty shard dirs, returns before/after/removed/kept; wired into `shader_cache.rs:83-84` (`Store::open` -> `prune_dir`) and `blobs.rs:66-68` (`use_pipeline_cache` -> `prune_cache`, blobs + `created-*`); caps `LARP_SHADER_CACHE_MB` (default 2048, `prune.rs:32`) and `LARP_PIPELINE_CACHE_MB` (default 4096, `:37`); 0 empties older entries, unset/empty/non-numeric falls back | red: with `plan` stubbed no-op, 8 prune tests failed; green larp-pipeline 31/31, larp-gpu prune 3/3 (lead re-verified); **at the defaults nothing is pruned today** (798 MB shaders, 713 MB pipelines, `stab-disk-growth.md:44-50`) - the caps bound future growth only; the dstorage store stays separately capped (`LARP_DSTORAGE_CACHE_GB`) |
 
 ## Upstream adoption (larp-more-better v0.8.1)
 
@@ -202,14 +207,21 @@ moved both ways and stay inside the run-to-run spread.
 
 ## Open blockers
 
-- **Disk headroom - gates every in-game check below**: C: has ~1.08 GB free right now
-  (`Get-Volume`: 1,156,452,352 B remaining of 510,945,914,880), and the pagefile is fixed at
-  16 GB, so free disk directly caps commit headroom (`angle-disk-pressure.md:8`, `:26-34`).
-  Disk-full is a proven failure cause, not a flake: `pipeline::created` failed 10/10 with
-  `Os error 112 StorageFull` at 0 GB and passed 0/10 after reclaim (`shadder-ledger.md:242-246`).
-  ~59 GB is reclaimable (Tier A caches ~4.9 GB + Tier B build artifacts ~54 GB;
-  `angle-disk-pressure.md:104-124`) - nothing was deleted this round. Until it is reclaimed, no
-  build or in-game A/B can be trusted to run.
+- **Disk headroom - gates every in-game check below**: C: was at ~1.08 GB free at round 8, was
+  reclaimed to **~16.8 GB** (`savant-log.md:352` - cargo registry+git, pip cache, stale audit
+  dirs, `target\debug\incremental` 7.9 GB, compiled deps kept), and now reads **~9.3 GB free**
+  (`Get-Volume`: 9,952,333,824 B remaining of 510,945,914,880 this tick; the survey measured
+  9.2 GB, `stab-disk-growth.md:11`) - the reclaimed space has been consumed again by builds and
+  run caches. The pagefile is fixed at 16 GB, so free disk directly caps commit headroom
+  (`angle-disk-pressure.md:8`, `:26-34`). Disk-full is a proven failure cause, not a flake:
+  `pipeline::created` failed 10/10 with `Os error 112 StorageFull` at 0 GB and passed 0/10 after
+  reclaim (`shadder-ledger.md:242-246`); failed legs also collapsed to ~29 MB free, and
+  DXCache+D3DSCache (9.1 GB) were cleared at 28 MB (`shadder-ledger.md:313`, `savant-log.md:340`).
+  What grows is attributed in `stab-disk-growth.md`: driver caches (not ours - they spiked then
+  self-pruned), `shadder-src\target` ~14.8 GB, run caches 3.26 GB, and the previously unbounded
+  blob stores - now bounded by `bfcb7d7` (2048/4096 MB defaults) plus `LARP_DSTORAGE_CACHE_GB`
+  for dstorage. Still below the runbook's 45 GB full-run floor (`method-steady-gate.md:59-61`),
+  so no build or in-game A/B is trusted yet.
 - **Aside heap pass** (`d0a257a`, `impl-aside-heap.md` §5): device work could run in the worker
   (`buffer_copy_watched` -> `shadow::found` -> `lookup` may create heaps/resources and queue uploads;
   `shadow.rs:5744`, `:5787`, `:4467-4514`); raw heap lifetimes vs `Heap::drop` (`descriptor.rs:350-360`);
@@ -259,6 +271,21 @@ moved both ways and stay inside the run-to-run spread.
 - **Frame pacing** (`9b495eb`, `8b30794`): wired into the blocking flip's wait behind
   `LARP_FRAME_PACING`, default OFF. In-game A/B pending - 120 s heavy scene, both arms, p99 frame time
   and p95 jitter (`wire-framepace.md`); the per-flag harness is `state/validate-flag.ps1`.
+  A challenger on saved vodka 0.9.0 logs (`challenge-pacer-idle.md`) **CONFIRMED** the 16-23%
+  adaptive-wait share (22.68% clean / 16.28% warm under the harness window) but **FALSIFIED**
+  "it is vsync" (tearing on, vsync off, presents ~45 ms = 2.7x the 60 Hz interval) and "it is GPU
+  work" (GPU active 38-54%, graphics queue starved 15-32 ms/frame, `gpu_wait_ms=0` in every
+  in-window hitch); whether the idle is voluntary is **NOT DECIDABLE from logs** - the settling
+  check is `LARP_FRAME_PACING=0` vs `1`, both orders, reading p99 present interval plus the
+  adaptive-wait share (`challenge-pacer-idle.md:91-106`).
+- **Draw excursion after world start** (challenger, saved logs only): the ledger's 2.0-2.9x draw
+  step-up (+2-4 ms prep) is **CONFIRMED** (median 2.17x, +2.75 ms), and the anchor to early
+  gameplay is confirmed in direction but **NARROWED** in value - median ~67-72 s, not ~80 s
+  (`challenge-excursion-transient.md:44-60`; full-log onsets all within world+90 s, max 89.1 s,
+  n=49, logs running up to 8148 s). "41/64 return (transient)" is **FALSIFIED as stated**: with a
+  sustained definition (>=10 s high, >=10 s low) only 12/49 return, 14/30 in-window are
+  undecidable because the log ends, and 4 persist (`:68-85`). "Camera-like" is **NOT DECIDABLE** -
+  no saved log records camera or input (`:100-103`). No code change.
 - **Framewarp margin** (`482e1df`): on by default when Frame Warp runs (96 px per edge;
   `LARP_FRAME_WARP_EDGE_PAD=0` disables), unit-tested only. Needs an in-game visual check at the edges
   when turning past the rendered FOV and a perf read; `field.rs` was unported until `291ab71`
@@ -270,9 +297,13 @@ moved both ways and stay inside the run-to-run spread.
   `impl-mips-resume.md`, `impl-shim-mipstats.md`).
 - **Mips content index** (scout round 8, rank 2; `scout-round8.md:68-83`): upstream LarpCity
   `576de5a` retires coarser kept mip sets first when the store is short of room (`ContentIndex`,
-  `has_finer`, `pressure_need`, `short_of_room`, `drop_coarser_kept`, `COARSER_RETIRED`). Ours keeps
-  only `by_name` + `kept` (`mips.rs:1929-1933`) and `rg by_content|pressure_need|short_of_room`
-  returns 0 - not ported; a finer set and its coarser variant are stored as unrelated entries today.
+  `has_finer`, `pressure_need`, `short_of_room`, `drop_coarser_kept`, `COARSER_RETIRED`).
+  **Steps 1-4 are ported** - `aebe2e1` (Store + `ContentIndex`) and `fd50b11` (`short_of_room`
+  variant 3a, `has_usable_finer`, `drop_coarser_kept`, `enter_at`/`release_at`). Still open:
+  steps 5-6 (`COARSER_RETIRED = 55` and the remaining tests) and the **in-game corruption + VRAM
+  check** - unit tests cannot see a wrongly retired mip. This lineage has no
+  `pressure_need`/`Room`/`drop_reason`, so only variant 3a exists and its cost is less eager
+  retirement under card pressure only (`impl-mips-content-index-2.md`).
 - **D3D12MA retiring-block priority** (scout round 8, rank 3; `scout-round8.md:85-96`): upstream
   LarpCity `7d35287` makes `BlockVector::AllocatePage` scan by priority (3 draining, 1 wholly
   retiring, 2 empty, 0 ordinary) so a wholly retiring block is not refilled ahead of an occupied
@@ -286,6 +317,17 @@ moved both ways and stay inside the run-to-run spread.
   (`impl-framewarp-field.md`).
 - **Screen-pass split** (`13ef259`): `LARP_SPLIT_SCREEN_PASSES` is default OFF; in-game A/B pending
   (`patch-unread-indirect.md`).
+- **TTPF recompression** (`ttpf-compression-study.md`): research only - no file in the install was
+  opened for writing and no build was run. The 57 `.ttpf` files (57.9 GiB) are already BCn-compressed
+  mips in per-mip zlib streams; Rockstar's streams are ~2% tighter than stock zlib 9, and Zopfli
+  recovers only ~0.3% (~100-150 MB of 48.7 GB) at enormous CPU cost (`:93-110`). **Verdict: no
+  gain - do not modify the install**; a real shrink needs lossy format/mip changes the tool cannot do
+  (`:165-173`).
+- **Steady gate** (`method-steady-gate.md`): `state/steady-gate.ps1` is a read-only pre-flight -
+  engine-absent, disk-free, cpu-idle, ram-free - printing PASS/FAIL per check then `GATE=PASS|FAIL`
+  and exiting 0/1. Live-verified `GATE=PASS` at 16.70 GB free, and the fail path really exits 1
+  (`-MinDiskGB 1000`). Thresholds are floors to override, not measurements (10 GB disk / 4 GB RAM /
+  10% CPU); the normal runbook uses `-MinDiskGB 45`, which this box would fail today.
 - **Vodka 0.9.0 comparison**: fps is **NOT DECIDABLE**, prep/us-draw is **ADOPT** (-10.4%); the
   settling A/B is 4 adjacent legs `V S S V`, both engines built from one commit each, shader
   replacements off for both arms (`challenge-vodka-verdict.md:119-144`).
