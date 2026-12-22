@@ -53,6 +53,43 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
 | `dfb8699` | cardmem idle-chunk residency ledger behind `LARP_CARD_LEDGER` (16 MiB chunks, Evict/MakeResident, frame pin) | pure ledger, default off; red 5 -> green 15; suite 601; no `Evict` exists in `cardmem.rs` yet - in-game must show lower card_mb with refused/no_room not rising and flat paging waits |
 | `11fd25d` | descriptor: 16 stripes for RANGED/RANGED_ENTRIES/RANGED_PLACED, `met` moved out of the index lock (`stage.rs`) | red at `RANGED_SHARDS=1` (both disjointness tests fail), suite 601; maker/maker collisions ~16x lower - saving is reasoned, not measured (in-game A/B via `Looked`/`Searched`/`MetWhileMade`) |
 | `9dd6d84` | always-on per-stage translation timing accumulator (`emit/mod.rs`), bitcode carved out of lower | stock binary within 3% of the instrumented run; release corpus (1,035 containers, two runs): lower 51.7/52.5%, bitcode 25.5/26.1%, structure 13.5/12.2%, ir ~4.7%, resource ~3.4% - lowering plus its optimiser is ~78% of a translation; 74.6 ms/container; larp-shader 184 passed |
+| `6a46293` | interval-scan loops build the wave-uniform fixed point and operand-use table only where they are read (`opt.rs:7106-7119`, `7407-7409`, `7458`, `7495`) | red first: `interval_scan_pass_builds_no_wave_uniform_set_without_a_candidate` fails on the old code (left 1, right 0); A/B same build alternating: bitcode min 15.43 -> 14.08 s per corpus run, lower in all three pairs (ratio to lower 0.860 -> 0.809); lib 186 passed; corpus share 34.3% -> 30.4% (noisy machine - direction only) |
+| `f12fc62` | BVH far-slack in the box test (port from larp-more-better): `FAR_SLACK`/`box_entry` in `bvh.rs:101`, slack added before the ordered compare in `emit/intersect.rs:377-383` | red: `box_entry_keeps_a_grazing_hit_the_plain_test_loses`; `box_entry_keeps_every_plain_hit` (10k random cases - slack only widens); shader suite 188 passed; `llvm_names` fails only on the missing external corpus |
+| `98f0300` | XMA carry/resume, SIMD IMDCT and PCM kernels ported from larp-more-better (`xma.rs`); SIMD IMDCT opt-in (`LARP_XMA_SIMD=1`), PCM kernel default on (bit-exact with `to_i16`) | XMA subset 9 -> 17; larp-formats 83 passed, 2 ignored; the cached-reservoir bit-reader rewrite was dropped (it would force editing our tests) |
+| `a0316ed` | `larp-weather` crate (varied weather, port from larp-more-better v0.8.1), wired as `LARP_WEATHER=off\|fix\|varied` with `LARP_WEATHER_VARIANCE` and diagnostics `LARP_WEATHER_DEV`/`FORCE`; default unchanged (our `LARP_WEATHER_FIX=1` stays opt-in) | larp-weather 44 passed (46 with diagnostics); `cargo check -p larp` clean; larp 'weather' tests 4 passed; only host interface is `larp_loader::replace` (`detour.rs:225`) - no loader changes |
+
+## Upstream adoption (larp-more-better v0.8.1)
+
+Gap survey of upstream `larp-more-better` v0.8.1 (`82a3657`, engine `ec5b73a`) against our `b7aab3d`.
+The two histories share no merge-base, so this is a semantic comparison, not a patch series. The
+licence is unchanged: both trees are GPL-3.0-or-later (`Cargo.toml:9`, `LICENSE`;
+`savant-queue.md:142`).
+
+**Taken (ports):**
+
+- **XMA carry/resume + SIMD IMDCT/PCM kernels** (`98f0300`): stream continuation and bit-exact
+  kernels. SIMD IMDCT stays opt-in (`LARP_XMA_SIMD=1`, unlike upstream's default-on) so today's
+  default output bits are unchanged; the PCM kernel is on by default because it is bit-exact.
+- **Varied weather** (`a0316ed`): the `larp-weather` crate, selected by `LARP_WEATHER=off|fix|varied`;
+  our existing fix stays the default (upstream's default-on was deliberately not copied).
+- **BVH far-slack robust traversal** (`f12fc62`): Ize 2013 slack so a grazing ray is not lost to
+  f32 rounding - `FAR_SLACK` at `bvh.rs:101`, applied at `emit/intersect.rs:377-383`.
+
+**Our own, not upstream:** the lazy wave-uniform build in interval-scan loops (`6a46293`) is a local
+optimisation, not a port. Upstream's large bitcode pass set (`d2.rs`, `opt/*`, `wavec_barriers.rs`,
+...) stays unported - `opt.rs` is deeply entangled (gap-upstream-shader.md §2c).
+
+**Deliberately not taken:**
+
+- `larp-recomp` whole (27.5k lines): its host glue needs `larp-gpu::sga_bridge` and
+  `larp-gpu::recomp_mem`, which our tree does not have, and every target keys on exact upstream title
+  offsets (gap-upstream-features.md §2.5, §5).
+- `larp-ui-d3d12` as a second device owner: its own root signatures, DXIL and upload ring would
+  duplicate bookkeeping `larp-gpu` already owns; any integration must go through
+  `DeviceOwnership::SharedEngine` and our heap/descriptor code (gap-upstream-features.md §2.2, §5).
+
+Full gap tables: `state/proposals/gap-upstream-gpu.md`, `gap-upstream-shader.md`,
+`gap-upstream-features.md`; the take list is `state/savant-queue.md:141-153`.
 
 ## Knob verdicts (2026-12-21, two pairs, both orders, insertq-only exe `CC77F37E` - older revision, see version skew below)
 
