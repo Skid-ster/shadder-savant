@@ -92,3 +92,86 @@ pub fn vertex_map(k: u32) -> u32 {
 
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+
+/// How far the box test pushes out the far end of a ray's span through a
+/// box, relative to its size: `2 I3u` with `I3u = 3u / (1 - 3u)` and
+/// `u = 2^-24`, which bounds the rounding of the subtraction, the
+/// multiplication and the comparison the span's ends come from (Ize,
+/// "Robust BVH Ray Traversal", JCGT 2013). Ported from larp-more-better.
+pub const FAR_SLACK: f32 = 3.576_279_5e-7;
+
+/// The box test of one box as the lowering does it (`emit/intersect.rs`
+/// `bvh_boxes`), op for op in single precision: the distance the ray
+/// enters the box at if it meets the box before `extent`, else `None`.
+/// Ported from larp-more-better (bvh.rs).
+pub fn box_entry(min: [f32; 3], max: [f32; 3], origin: [f32; 3], inverse: [f32; 3], extent: f32) -> Option<f32> {
+    let (mut near, mut far) = ([0.0f32; 3], [0.0f32; 3]);
+    for a in 0..3 {
+        let inverse = inverse[a].max(-f32::MAX).min(f32::MAX);
+        let low = (min[a] - origin[a]) * inverse;
+        let high = (max[a] - origin[a]) * inverse;
+        near[a] = low.min(high);
+        far[a] = low.max(high);
+    }
+    let enter = near[0].max(near[1]).max(near[2]);
+    let leave = far[0].min(far[1]).min(far[2]);
+    let leave = leave + leave.abs() * FAR_SLACK;
+    let from = enter.max(0.0);
+    (leave >= from && enter < extent && !min[0].is_nan()).then_some(enter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The box test without the far slack: the code as it was before the
+    /// port, kept here so the test shows what the slack buys.
+    fn box_entry_plain(min: [f32; 3], max: [f32; 3], origin: [f32; 3], inverse: [f32; 3], extent: f32) -> Option<f32> {
+        let (mut near, mut far) = ([0.0f32; 3], [0.0f32; 3]);
+        for a in 0..3 {
+            let inverse = inverse[a].max(-f32::MAX).min(f32::MAX);
+            let low = (min[a] - origin[a]) * inverse;
+            let high = (max[a] - origin[a]) * inverse;
+            near[a] = low.min(high);
+            far[a] = low.max(high);
+        }
+        let enter = near[0].max(near[1]).max(near[2]);
+        let leave = far[0].min(far[1]).min(far[2]);
+        let from = enter.max(0.0);
+        (leave >= from && enter < extent && !min[0].is_nan()).then_some(enter)
+    }
+
+    /// A ray that grazes a box exactly at a corner: the far end rounds just
+    /// below the near end, so the plain test loses the hit and the slacked
+    /// one keeps it (Ize, JCGT 2013).
+    #[test]
+    fn box_entry_keeps_a_grazing_hit_the_plain_test_loses() {
+        // x: far = 1.5000001 - 0.5 = 1.0000001; y: near = 1.0000002;
+        // z: far = 1.0000001. leave = 1.0000001 < enter = 1.0000002 by
+        // one ulp, which the slack covers.
+        let (min, max) = ([0.0, 1.000_000_2, 0.0], [1.500_000_1, 5.0, 1.000_000_1]);
+        let (origin, inverse) = ([0.5, 0.0, 0.0], [1.0; 3]);
+        assert_eq!(box_entry_plain(min, max, origin, inverse, 10.0), None);
+        assert!(box_entry(min, max, origin, inverse, 10.0).is_some());
+    }
+
+    /// The slack only ever widens the span: every hit the plain test finds,
+    /// the slacked test finds too.
+    #[test]
+    fn box_entry_keeps_every_plain_hit() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0 * 4.0 - 2.0
+        };
+        for _ in 0..10_000 {
+            let o = [next().abs(), next().abs(), next().abs()];
+            let lo = [next(), next(), next()];
+            let hi = [lo[0] + next().abs() + 1e-3, lo[1] + next().abs() + 1e-3, lo[2] + next().abs() + 1e-3];
+            let inv = [next(), next(), next()];
+            if let Some(plain) = box_entry_plain(lo, hi, o, inv, 100.0) {
+                assert_eq!(box_entry(lo, hi, o, inv, 100.0), Some(plain), "{lo:?} {hi:?} {o:?} {inv:?}");
+            }
+        }
+    }
+}
