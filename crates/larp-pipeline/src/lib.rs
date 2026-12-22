@@ -11,9 +11,14 @@
 
 mod cache;
 mod cache_pack;
+mod prune;
 
 pub use cache::{Cache, CacheKey};
 pub use cache_pack::{HEADER_LEN, PackCache, PackLock, RECORD_HEADER_LEN};
+pub use prune::{
+    DEFAULT_PIPELINE_CACHE_MB, DEFAULT_SHADER_CACHE_MB, Entry, PIPELINE_CACHE_MB, Pruned, SHADER_CACHE_MB,
+    cap_bytes, cap_from_env, plan, prune, run_start,
+};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

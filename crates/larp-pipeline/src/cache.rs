@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
@@ -47,6 +48,32 @@ impl Cache {
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Opens (creating) the cache at `root` as [`open`], then prunes its
+    /// entries to `budget` bytes ([`crate::prune::prune`]): oldest first,
+    /// never one modified at or after `keep_since`, never one `in_use` names.
+    /// A miss only costs the work again, so a prune never loses an answer.
+    pub fn open_pruned(
+        root: impl Into<PathBuf>,
+        budget: u64,
+        keep_since: SystemTime,
+        in_use: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        let cache = Self::open(root)?;
+        let done = crate::prune::prune(&cache.root, budget, keep_since, in_use)
+            .with_context(|| format!("pruning {}", cache.root.display()))?;
+        if done.removed > 0 {
+            tracing::info!(
+                removed = done.removed,
+                kept = done.kept,
+                before_mb = done.before / (1 << 20),
+                after_mb = done.after / (1 << 20),
+                cap_mb = budget / (1 << 20),
+                "shader cache: pruned to its cap"
+            );
+        }
+        Ok(cache)
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -279,5 +306,32 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("larp-cache-test-refused");
         assert!(Cache::open(&root).is_err());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn an_opened_cache_is_pruned_to_its_cap_keeping_the_newest() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let write_at = |path: &Path, bytes: &[u8], when: SystemTime| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        let scratch = Scratch::new("pruned");
+        let root = &scratch.0;
+        write_at(&root.join("aa").join("old"), &[0u8; 40], at(10));
+        write_at(&root.join("bb").join("new"), &[0u8; 40], at(20));
+
+        let _cache = Cache::open_pruned(root, 40, at(1_000), &|_| false).unwrap();
+        assert!(!root.join("aa").join("old").exists(), "the oldest entry went");
+        assert!(root.join("bb").join("new").exists(), "the newest stays");
+        // Under the cap again: the next open takes nothing.
+        assert!(Cache::open_pruned(root, 40, at(1_000), &|_| false).is_ok());
+        assert!(root.join("bb").join("new").exists());
     }
 }

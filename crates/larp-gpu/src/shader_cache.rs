@@ -78,7 +78,10 @@ enum Store {
 impl Store {
     /// Opens the cache at `dir`. Packed, entries live in `dir/shaders.pack`
     /// and the directory is a read-only fallback (nothing writes to it).
+    /// Either way the folder is first pruned to `LARP_SHADER_CACHE_MB`
+    /// ([`prune_dir`]).
     fn open(dir: &Path, pack: bool) -> anyhow::Result<Store> {
+        prune_dir(dir);
         if pack {
             Ok(Store::Pack(PackCache::open_with_legacy(
                 dir.join("shaders.pack"),
@@ -120,6 +123,36 @@ impl Store {
                 pack.remove(key.as_bytes());
             }
         }
+    }
+}
+
+/// Prunes the shader cache folder to `LARP_SHADER_CACHE_MB` ([`prune_dir_to`]).
+fn prune_dir(dir: &Path) {
+    let cap = larp_pipeline::cap_from_env(
+        larp_pipeline::SHADER_CACHE_MB,
+        larp_pipeline::DEFAULT_SHADER_CACHE_MB,
+    );
+    prune_dir_to(dir, cap);
+}
+
+/// Prunes `dir` to `cap` bytes ([`larp_pipeline::prune`]): entries older
+/// than this run, oldest first. Nothing of this run is taken (entries
+/// modified since [`larp_pipeline::run_start`] are protected), and a file
+/// another process holds cannot be removed on Windows anyway; one removed
+/// under it on Unix is only translated again. A failure is said and does
+/// not stop the run.
+fn prune_dir_to(dir: &Path, cap: u64) {
+    match larp_pipeline::prune(dir, cap, larp_pipeline::run_start(), &|_| false) {
+        Ok(done) if done.removed > 0 => tracing::info!(
+            removed = done.removed,
+            kept = done.kept,
+            before_mb = done.before / (1 << 20),
+            after_mb = done.after / (1 << 20),
+            cap_mb = cap / (1 << 20),
+            "shader cache: pruned to its cap"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "shader cache: could not be pruned"),
     }
 }
 
@@ -1067,5 +1100,31 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn a_shader_cache_folder_is_pruned_to_its_cap_keeping_the_newest() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let write_at = |path: &std::path::Path, bytes: &[u8], when: std::time::SystemTime| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        let scratch = Scratch::new("prune");
+        write_at(&scratch.0.join("aa").join("old"), &[0u8; 40], at(10));
+        write_at(&scratch.0.join("bb").join("new"), &[0u8; 40], at(20));
+
+        prune_dir_to(&scratch.0, 40);
+        assert!(!scratch.0.join("aa").join("old").exists(), "the oldest entry went");
+        assert!(scratch.0.join("bb").join("new").exists(), "the newest stays");
+        // Under the cap: the next prune takes nothing.
+        prune_dir_to(&scratch.0, 40);
+        assert!(scratch.0.join("bb").join("new").exists());
     }
 }

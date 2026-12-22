@@ -61,9 +61,47 @@ use windows::Win32::Graphics::Direct3D12::*;
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps compiled pipelines and the lists of the title's creations in
-/// `dir` from now on.
+/// `dir` from now on, and bounds the folder to `LARP_PIPELINE_CACHE_MB`
+/// once ([`prune_cache`]).
 pub fn use_pipeline_cache(dir: PathBuf) {
-    let _ = DIR.set(dir);
+    let _ = DIR.set(dir.clone());
+    prune_cache(&dir);
+}
+
+/// Bounds the pipelines' folder to `LARP_PIPELINE_CACHE_MB` at the first
+/// use, before a writer has written anything of this run: blobs and the
+/// creation lists older than the run, oldest first ([`prune_cache_to`]).
+fn prune_cache(dir: &Path) {
+    static PRUNED: OnceLock<()> = OnceLock::new();
+    if PRUNED.set(()).is_err() {
+        return;
+    }
+    let cap = larp_pipeline::cap_from_env(
+        larp_pipeline::PIPELINE_CACHE_MB,
+        larp_pipeline::DEFAULT_PIPELINE_CACHE_MB,
+    );
+    prune_cache_to(dir, cap);
+}
+
+/// Prunes `dir` to `cap` bytes ([`larp_pipeline::prune`]): blobs and the
+/// creation lists of earlier runs, oldest first. Nothing of this run is
+/// taken (files modified since [`larp_pipeline::run_start`] are protected);
+/// a blob another process holds cannot be removed on Windows anyway. A lost
+/// blob is compiled again and a lost list is listed again, so a prune only
+/// costs time. A failure is said and does not stop the run.
+fn prune_cache_to(dir: &Path, cap: u64) {
+    match larp_pipeline::prune(dir, cap, larp_pipeline::run_start(), &|_| false) {
+        Ok(done) if done.removed > 0 => tracing::info!(
+            removed = done.removed,
+            kept = done.kept,
+            before_mb = done.before / (1 << 20),
+            after_mb = done.after / (1 << 20),
+            cap_mb = cap / (1 << 20),
+            "pipeline cache: pruned to its cap"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "pipeline cache: could not be pruned"),
+    }
 }
 
 /// The folder they are kept in, if any.
@@ -1207,6 +1245,34 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_cache_folder_is_pruned_to_its_cap_keeping_the_newest() -> std::io::Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let unique = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let root = std::env::temp_dir().join(format!("larp-blob-prune-{}-{unique}", std::process::id()));
+        let write_at = |path: &Path, bytes: &[u8], when: std::time::SystemTime| -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, bytes)?;
+            std::fs::OpenOptions::new().write(true).open(path)?.set_modified(when)
+        };
+        write_at(&root.join("blobs").join("aa").join("old"), &[0u8; 40], at(10))?;
+        write_at(&root.join("blobs").join("bb").join("new"), &[0u8; 40], at(20))?;
+        write_at(&root.join("created-shaders.bin"), &[0u8; 40], at(30))?;
+
+        // 120 bytes over a 40-byte cap: the two oldest go, the newest stays.
+        prune_cache_to(&root, 40);
+        assert!(!root.join("blobs").join("aa").join("old").exists());
+        assert!(!root.join("blobs").join("bb").join("new").exists());
+        assert!(root.join("created-shaders.bin").exists(), "the newest file stays");
+        // Under the cap: the next prune takes nothing.
+        prune_cache_to(&root, 40);
+        assert!(root.join("created-shaders.bin").exists());
+        std::fs::remove_dir_all(&root)
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
