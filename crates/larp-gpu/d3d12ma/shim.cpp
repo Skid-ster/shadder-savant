@@ -138,6 +138,13 @@ struct Heaps {
         int pool;
     };
     std::unordered_map<ID3D12Heap*, Held> taken;
+    // Under `lock`: each pool's revision, moved on every piece taken, moved or
+    // actually given back there. A refusal waits on the revision it saw, so a
+    // pool that changed is tried again before its frame comes. (Mip
+    // compaction increment 2.)
+    UINT64 revision[5] = {};
+    // Which page of the sparse list the next scan takes.
+    std::atomic<UINT64> sparse_scan{0};
 };
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
@@ -184,6 +191,7 @@ struct Piece final : IUnknown {
             Heaps::Held& held = heaps->taken[heap];
             held.taken += size;
             held.pool = pool;
+            ++heaps->revision[pool];
         }
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -205,6 +213,7 @@ struct Piece final : IUnknown {
                 if (it != heaps->taken.end()) {
                     it->second.taken -= (std::min)(it->second.taken, size);
                     if (it->second.taken == 0) heaps->taken.erase(it);
+                    ++heaps->revision[pool];
                 }
             }
             allocation->Release();
@@ -463,40 +472,112 @@ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
     piece->Release();
 }
 
+// The sparse scan's last answer beyond the heap ids: the allocator page its
+// list came from and each returned heap's pool revision. Kept per thread:
+// each caller copies its own before another scan. (Mip compaction increment 2.)
+struct SparseStats {
+    UINT64 pooled, taken, page;
+    UINT64 revisions[64]; // one per returned heap, up to the layer's most
+};
+static thread_local SparseStats last_sparse;
+
+// The last sparse scan's answer of this thread: the pooled and taken bytes of
+// the pools a move could use, the page its list came from, and one revision
+// per returned heap (at most 64). False where `count` is past 64.
+extern "C" BOOL larp_d3d12ma_sparse_stats(UINT64* pooled, UINT64* taken, UINT64* page, UINT64* revisions,
+                                         UINT64 count) noexcept {
+    if (count > 64) return FALSE;
+    *pooled = last_sparse.pooled;
+    *taken = last_sparse.taken;
+    *page = last_sparse.page;
+    std::copy_n(last_sparse.revisions, count, revisions);
+    return TRUE;
+}
+
+// The page of a sparse list of `count` heaps, cut into pages of `cap` (the
+// last shorter), that a scan takes: each scan the next in turn, so a blocked
+// prefix does not hide the tail. Zero while the list fits one page.
+extern "C" UINT64 larp_d3d12ma_sparse_page(UINT64 scan, UINT64 count, UINT64 cap) noexcept {
+    if (!cap || count <= cap) return 0;
+    return scan % (1 + (count - 1) / cap);
+}
+
+// A pool's heaps as one scan finds them: their size and the bytes taken in
+// them, the free bytes of the other heaps of the pool, its revision, and
+// whether one of its heaps is sparse.
+struct PoolSpace {
+    UINT64 pooled, taken, elsewhere, revision;
+    bool sparse;
+    constexpr bool movable() const { return sparse && elsewhere != 0; }
+};
+static_assert(!PoolSpace{100, 20, 0, 0, true}.movable());
+static_assert(!PoolSpace{100, 80, 20, 0, false}.movable());
+static_assert(PoolSpace{200, 100, 20, 0, true}.movable());
+
 // The heaps of the pools for textures that are no targets that hold no more than
 // `most` thousandths of their size, those that hold least first, at most `cap` of them into
 // `sparse` (as numbers, as `larp_d3d12ma_where` gives them); `count` is how many. `free` is the free
 // bytes of the other heaps of those pools: what moving the textures out of the sparse ones can take.
 // Where the list could not be grown (memory there was not), no heap is found and nothing is free:
 // nothing is moved this time, and the next look tries again. (LarpCity PR #5691.)
+// The scan also keeps, for `larp_d3d12ma_sparse_stats`, the page it took and each heap's pool
+// revision, so a refusal can wait on what changed instead of on frames alone.
 extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* free) {
     *count = 0;
     *free = 0;
+    last_sparse = {};
     guarded([&]() -> HRESULT {
-        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
-        UINT64 elsewhere = 0;
+        struct Candidate {
+            UINT64 taken, heap;
+            int pool;
+        };
+        std::vector<Candidate> found;
+        PoolSpace pools[5] = {};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, held] : heaps->taken) {
                 // A target's heap is in the map too; its pieces are never moved.
                 if (held.pool == 1) continue;
-                const UINT64 taken = held.taken;
+                PoolSpace& pool = pools[held.pool];
                 const UINT64 size = heaps->sizes[held.pool];
-                if (taken * 1000 <= size * most) {
+                pool.pooled += size;
+                pool.taken += held.taken;
+                pool.revision = heaps->revision[held.pool];
+                if (held.taken * 1000 <= size * most) {
                     growth();
-                    found.emplace_back(taken, heap);
+                    found.push_back({held.taken, reinterpret_cast<UINT64>(heap), held.pool});
+                    pool.sparse = true;
                 } else {
-                    elsewhere += size - (std::min)(taken, size);
+                    pool.elsewhere += size - (std::min)(held.taken, size);
                 }
             }
         }
-        std::sort(found.begin(), found.end());
-        // Written only once the list is whole: a failure above leaves the empty answer.
-        for (const auto& [taken, heap] : found) {
-            if (*count == cap) break;
-            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
+        });
+        // Only a pool with a sparse heap and room elsewhere can take a move.
+        for (const PoolSpace& pool : pools) {
+            if (!pool.movable()) continue;
+            *free += pool.elsewhere;
+            last_sparse.pooled += pool.pooled;
+            last_sparse.taken += pool.taken;
         }
-        *free = elsewhere;
+        // Page only eligible sources; with no room anywhere, keep the list whole for the line.
+        if (*free) {
+            found.erase(
+                std::remove_if(found.begin(), found.end(), [&](const Candidate& c) { return !pools[c.pool].movable(); }),
+                found.end());
+        }
+        if (cap && found.size() > cap) {
+            const UINT64 scan = heaps->sparse_scan.fetch_add(1, std::memory_order_relaxed);
+            last_sparse.page = larp_d3d12ma_sparse_page(scan, found.size(), cap);
+        }
+        // Written only once the list is whole: a failure above leaves the empty answer.
+        for (UINT64 i = last_sparse.page * cap; i < found.size() && *count < cap; ++i) {
+            const Candidate& c = found[i];
+            if (*count < 64) last_sparse.revisions[*count] = pools[c.pool].revision;
+            sparse[(*count)++] = c.heap;
+        }
         return S_OK;
     });
 }

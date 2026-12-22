@@ -2243,19 +2243,17 @@ fn check_compaction() {
     if ids.is_empty() || free == 0 {
         return;
     }
-    // The shim reports only the heap ids today, so one page, revision 0 for
-    // every heap and no pressure level: refusals expire by frame until it
-    // reports a page and pool revisions (survey-mips.md step 2).
-    let sparse = SparseHeaps {
-        revisions: vec![0; ids.len()],
-        ids,
-        page: 0,
-        pressure: Pressure {
-            over_target: card_over,
-            at_budget: figures.is_some_and(|(used, target)| used >= target),
-            level: 0,
-        },
+    // The shim's page and pool revisions, where it reports them (it does not
+    // for more heaps than it keeps): refusals then reopen on a change of the
+    // pool, and the resume cursor is kept per allocator page. Without them,
+    // page 0 and revision 0, and a refusal expires by frame.
+    let stats = crate::texheap::sparse_stats(ids.len());
+    let pressure = Pressure {
+        over_target: card_over,
+        at_budget: figures.is_some_and(|(used, target)| used >= target),
+        level: crate::cardmem::pressure_level(),
     };
+    let sparse = SparseHeaps::scanned(ids, stats, pressure);
     // Under pressure we can retry on the next frame if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
     if let Ok(mut guard) = MIPS.try_lock()
@@ -2298,14 +2296,28 @@ impl Pressure {
 
 /// The sparse heaps one look scans, with what the refusal history keys on:
 /// the allocator page they came from, each heap's pool revision, and the
-/// card's pressure. Today the shim reports only the heap ids
-/// (`texheap::sparse`), so the page is 0 and every revision is 0: a refusal
-/// expires by frame until it reports a page and revisions.
+/// card's pressure. The page and revisions are the shim's
+/// (`texheap::sparse_stats`); where it reports none, page 0 and revision 0
+/// for every heap, and a refusal expires by frame.
 struct SparseHeaps {
     ids: Vec<u64>,
     page: usize,
     revisions: Vec<u64>,
     pressure: Pressure,
+}
+
+impl SparseHeaps {
+    /// One look's heaps with the shim's page and revisions, by rank; a
+    /// revision the shim did not report is 0.
+    fn scanned(ids: Vec<u64>, stats: Option<(usize, Vec<u64>)>, pressure: Pressure) -> Self {
+        let (page, revisions) = match stats {
+            Some((page, revisions)) => {
+                (page, ids.iter().enumerate().map(|(rank, _)| revisions.get(rank).copied().unwrap_or(0)).collect())
+            }
+            None => (0, vec![0; ids.len()]),
+        };
+        Self { ids, page, revisions, pressure }
+    }
 }
 
 /// Why a relocation was refused, and how many frames its heap waits before
@@ -4002,5 +4014,83 @@ mod refusal_tests {
         assert!(probe(&mut history, &sparse, 1).is_empty());
         sparse.pressure.level += 1;
         assert_eq!(probe(&mut history, &sparse, 2), [1, 2]);
+    }
+
+    #[test]
+    fn the_production_mapping_wires_the_shims_page_and_revisions() {
+        let ids = vec![11u64, 12, 13];
+        let pressure = Pressure::default();
+        // A shim that reports only heap ids: page 0, revision 0 for each.
+        let old = SparseHeaps::scanned(ids.clone(), None, pressure);
+        assert_eq!(old.page, 0);
+        assert_eq!(old.revisions, vec![0; 3], "the fallback is zeros");
+        // A multi-page snapshot with pool revisions is wired through by rank.
+        let new = SparseHeaps::scanned(ids, Some((2, vec![7, 8])), pressure);
+        assert_eq!(new.page, 2);
+        assert_eq!(new.revisions, vec![7, 8, 0], "a revision not reported falls back to 0");
+    }
+
+    #[test]
+    fn a_multi_page_snapshot_resumes_on_its_own_page() {
+        let ids: Vec<u64> = (1..=10).collect();
+        let mut sparse = snapshot(&ids);
+        sparse.page = 1;
+        let mut history = Refusals::default();
+        let mut tried = Vec::new();
+        let mut look = |history: &mut Refusals, frame| {
+            tried.clear();
+            history.place_limited(
+                ids.clone(),
+                &sparse,
+                frame,
+                Limits::full(),
+                |h| (*h, *h as usize),
+                |h| rank_of(&ids, h),
+                |h| {
+                    tried.push(*h);
+                    Attempt::Refused(Refusal::NoFit)
+                },
+            );
+            tried.clone()
+        };
+        // Four refusals on page 1 leave its cursor after the fourth heap.
+        assert_eq!(look(&mut history, 0), [1, 2, 3, 4]);
+        assert_eq!(history.resume_after[0], None, "page 0's cursor is untouched");
+        assert_eq!(history.resume_after[1], Some((4, 4)));
+        // The next look on page 1 resumes past them rather than repeating them.
+        assert_eq!(look(&mut history, 1), [5, 6, 7, 8]);
+        assert_eq!(history.resume_after[1], Some((8, 8)));
+    }
+
+    #[test]
+    fn a_refusal_waits_for_its_frame_or_a_new_revision() {
+        let ids = [1u64, 2];
+        let mut sparse = snapshot(&ids);
+        let mut history = Refusals::default();
+        let mut tried = Vec::new();
+        let mut probe = |history: &mut Refusals, sparse: &SparseHeaps, frame| {
+            tried.clear();
+            history.place_limited(
+                ids.to_vec(),
+                sparse,
+                frame,
+                Limits::full(),
+                |h| (*h, *h as usize),
+                |h| rank_of(&ids, h),
+                |h| {
+                    tried.push(*h);
+                    Attempt::Refused(Refusal::NoFit)
+                },
+            );
+            tried.clone()
+        };
+        assert_eq!(probe(&mut history, &sparse, 0), [1, 2]);
+        // Same revisions: both wait their retry window.
+        assert!(probe(&mut history, &sparse, 1).is_empty());
+        // A new revision of heap 1's pool reopens it alone, before its frame.
+        sparse.revisions[0] += 1;
+        assert_eq!(probe(&mut history, &sparse, 2), [1]);
+        // The window over, heap 2 is tried again.
+        assert_eq!(probe(&mut history, &sparse, 17), [2]);
     }
 }

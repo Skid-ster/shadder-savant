@@ -60,6 +60,7 @@ unsafe extern "C" {
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn larp_d3d12ma_sparse_stats(pooled: *mut u64, taken: *mut u64, page: *mut u64, revisions: *mut u64, count: u64) -> i32;
     fn larp_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -272,6 +273,30 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     Some((heaps, free))
 }
 
+/// The most heaps a sparse scan returns (`d3d12ma/shim.cpp` `SparseStats`).
+pub(crate) const SPARSE_HEAPS: usize = 64;
+
+/// What the last sparse scan found beyond the heap ids
+/// (`larp_d3d12ma_sparse_stats`): the allocator page its list came from and
+/// each returned heap's pool revision, by rank. `None` where the shim has no
+/// answer (more heaps than it reports): the caller then keys on page 0 and
+/// revision 0, as before.
+/// (Mip compaction increment 2.)
+pub(crate) fn sparse_stats(count: usize) -> Option<(usize, Vec<u64>)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    if count > SPARSE_HEAPS {
+        return None;
+    }
+    let (mut pooled, mut taken, mut page) = (0u64, 0u64, 0u64);
+    let mut revisions = [0u64; SPARSE_HEAPS];
+    // SAFETY: the allocator is live for the run; `revisions` has room for
+    // `count` numbers, checked above; the out pointers are ours.
+    let ok =
+        unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), count as u64) };
+    let _ = (pooled, taken);
+    (ok != 0).then(|| (page as usize, revisions[..count].to_vec()))
+}
+
 /// A texture like `old` (its description, in the copy-destination state),
 /// placed in the free space of a heap that holds more than `old`'s heap: no
 /// heap is made for it. `None` where there is no such room, or `old` was not
@@ -417,6 +442,7 @@ mod tests {
 
     unsafe extern "C" {
         fn larp_d3d12ma_fail_growths(count: i32);
+        fn larp_d3d12ma_sparse_stats(pooled: *mut u64, taken: *mut u64, page: *mut u64, revisions: *mut u64, count: u64) -> i32;
     }
 
     /// The shim's counts of its heaps grow a map and a list, which throw where
@@ -486,6 +512,20 @@ mod tests {
             assert_eq!((count, free), (0, 0));
             larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
             assert_eq!(count, 1, "the heap the texture is in, once the list can grow");
+
+            // The scan's page and pool revisions: one heap, one page, and the
+            // pool's revision moved when the piece was taken.
+            let (mut pooled, mut taken_bytes, mut page) = (0u64, 0u64, 0u64);
+            let mut revisions = [0u64; 1];
+            assert_ne!(
+                larp_d3d12ma_sparse_stats(&mut pooled, &mut taken_bytes, &mut page, revisions.as_mut_ptr(), 1),
+                0
+            );
+            assert_eq!(page, 0);
+            assert!(revisions[0] >= 1, "the pool's revision moved: {revisions:?}");
+            // Past the most it reports, it answers none.
+            let mut over = [0u64; 1];
+            assert_eq!(larp_d3d12ma_sparse_stats(&mut pooled, &mut taken_bytes, &mut page, over.as_mut_ptr(), 65), 0);
 
             drop(texture);
             assert_eq!(taken(), 0);
