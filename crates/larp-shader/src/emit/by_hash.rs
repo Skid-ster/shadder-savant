@@ -665,6 +665,51 @@ impl Feed {
 }
 
 #[cfg(test)]
+mod tile_list_tests {
+    use super::*;
+
+    /// The water tile-list program (TV_GenerateTiles): its code's length and FNV-1a.
+    const WATER: (usize, u64) = (2112, 0x377a_8d97_4fb8_631f);
+
+    /// The words the wave32 tile-list patch writes, by byte offset: one entry per
+    /// instruction of the two allocation stretches that is not the title's own. Every
+    /// other instruction (the atomic adds, the exec restore, the waitcnt, the buffer
+    /// load) stays as the title wrote it.
+    const PATCHED: &[(usize, u32)] = &[
+        (0x6c8, 0xBF80_0000), // s_nop 0 (drop single-lane election)
+        (0x6d0, 0xBE82_0381), // s_mov_b32 s2, 1 (per-lane add of 1)
+        (0x6e8, 0x7E0C_0280), // v_mov_b32 v6, 0
+        (0x6ec, 0xBF80_0000),
+        (0x6f4, 0xBE82_0380), // s_mov_b32 s2, 0
+        (0x6f8, 0x7E0A_0305), // v_mov_b32 v5, v5
+        (0x6fc, 0xBF80_0000),
+        (0x72c, 0xBF80_0000), // s_nop 0
+        (0x734, 0xBE82_0381), // s_mov_b32 s2, 1
+        (0x754, 0x7E0C_0280), // v_mov_b32 v6, 0
+        (0x758, 0xBF80_0000),
+        (0x760, 0xBE83_0380), // s_mov_b32 s3, 0
+        (0x764, 0x7E0A_0305), // v_mov_b32 v5, v5
+        (0x768, 0xBF80_0000),
+    ];
+
+    /// The patch writes its own instructions and no others: each hunk is as narrow as
+    /// the transform it makes, so the title's atomic, branch, wait and load words in
+    /// the two allocation stretches are never overwritten.
+    #[test]
+    fn the_water_tile_list_patch_writes_only_its_own_instructions() {
+        let mut written = Vec::new();
+        for rule in CODE.iter().filter(|r| (r.len, r.fnv) == WATER) {
+            assert!(!rule.every_host, "the patch is for hosts of 32-lane waves");
+            let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+            for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+                written.push((at, word));
+            }
+        }
+        assert_eq!(written, PATCHED);
+    }
+}
+
+#[cfg(test)]
 mod reflection_tests;
 
 #[cfg(test)]

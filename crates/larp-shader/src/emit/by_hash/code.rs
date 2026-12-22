@@ -1474,55 +1474,79 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // slots another part reserved, so tiles are overwritten and lose their light. Here every
     // lane takes its own slot: no election, an add of 1, and the atomic's own result as its
     // slot (base 0, rank the result). The rest is the title's code; the stretches keep their
-    // lengths (an 8-byte `v_mbcnt` becomes `v_mov_b32` and `s_nop`), so no branch moves.
+    // lengths (an 8-byte `v_mbcnt` becomes `v_mov_b32` and `s_nop`), so no branch moves. Each
+    // hunk below is only as wide as the words it changes: the atomic adds, the `s_cbranch_execz`,
+    // the exec restore, the `s_waitcnt` and the `s_buffer_load_dword` stay the title's.
     Code {
         len: 2112,
         fnv: 0x377a_8d97_4fb8_631f,
         from: 0x6c8,
+        to: 0x6cc,
+        every_host: false,
+        words: &[0xBF80_0000], // 6c8 s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6d0,
+        to: 0x6d4,
+        every_host: false,
+        words: &[0xBE82_0381], // 6d0 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6e8,
+        to: 0x6f0,
+        every_host: false,
+        words: &[0x7E0C_0280, 0xBF80_0000], // 6e8 v_mov_b32 v6, 0; 6ec s_nop 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6f4,
         to: 0x700,
         every_host: false,
-        words: &[
-            0xBF80_0000, // 6c8 s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
-            0xBF88_0005, // 6cc s_cbranch_execz
-            0xBE82_0381, // 6d0 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
-            0x7E0A_0202, // 6d4 v_mov_b32 v5, s2
-            0xBF80_0000, // 6d8 s_nop 0
-            0xE0C8_4000, // 6dc buffer_atomic_add v5, off, s[36:39], 0 glc (dword 0)
-            0x8009_0500, // 6e0
-            0xBEFE_040C, // 6e4 s_mov_b64 exec, s[12:13]
-            0x7E0C_0280, // 6e8 v_mov_b32 v6, 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
-            0xBF80_0000, // 6ec s_nop 0
-            0xBF8C_3F70, // 6f0 s_waitcnt vmcnt(0)
-            0xBE82_0380, // 6f4 s_mov_b32 s2, 0 (v_readfirstlane_b32 s2, v5)
-            0x7E0A_0305, // 6f8 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
-            // 6fc s_nop 0; 700 v_add_nc_u32 v5, s2, v5: the lane's own slot
-        ],
+        // 6f4 s_mov_b32 s2, 0 (v_readfirstlane_b32 s2, v5); 6f8 v_mov_b32 v5, v5
+        // (v_mbcnt_hi_u32_b32 v5, exec_hi, v6); 6fc s_nop 0. 700 v_add_nc_u32 v5, s2, v5:
+        // the lane's own slot.
+        words: &[0xBE82_0380, 0x7E0A_0305, 0xBF80_0000],
     },
     // TV_GenerateTiles' second allocation (dword 8): see the first.
     Code {
         len: 2112,
         fnv: 0x377a_8d97_4fb8_631f,
         from: 0x72c,
+        to: 0x730,
+        every_host: false,
+        words: &[0xBF80_0000], // 72c s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x734,
+        to: 0x738,
+        every_host: false,
+        words: &[0xBE82_0381], // 734 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x754,
+        to: 0x75c,
+        every_host: false,
+        words: &[0x7E0C_0280, 0xBF80_0000], // 754 v_mov_b32 v6, 0; 758 s_nop 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x760,
         to: 0x76c,
         every_host: false,
-        words: &[
-            0xBF80_0000, // 72c s_nop 0 (v_cmpx_eq_i32 exec, s14, v6: the election)
-            0xBF88_0005, // 730 s_cbranch_execz
-            0xBE82_0381, // 734 s_mov_b32 s2, 1 (s_bcnt1_i32_b64 s2, s[2:3])
-            0x7E0A_0202, // 738 v_mov_b32 v5, s2
-            0xBF80_0000, // 73c s_nop 0
-            0xE0C8_4020, // 740 buffer_atomic_add v5, off, s[36:39], 0 offset:32 glc (dword 8)
-            0x8009_0500, // 744
-            0xBEFE_040C, // 748 s_mov_b64 exec, s[12:13]
-            0xF420_008E, // 74c s_buffer_load_dword s2, s[28:31], 0xbc
-            0xFA00_00BC, // 750
-            0x7E0C_0280, // 754 v_mov_b32 v6, 0 (v_mbcnt_lo_u32_b32 v6, exec_lo, 0)
-            0xBF80_0000, // 758 s_nop 0
-            0xBF8C_3F70, // 75c s_waitcnt vmcnt(0)
-            0xBE83_0380, // 760 s_mov_b32 s3, 0 (v_readfirstlane_b32 s3, v5)
-            0x7E0A_0305, // 764 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
-            // 768 s_nop 0; 76c v_add_nc_u32 v5, s3, v5: the lane's own slot
-        ],
+        // 760 s_mov_b32 s3, 0 (v_readfirstlane_b32 s3, v5); 764 v_mov_b32 v5, v5
+        // (v_mbcnt_hi_u32_b32 v5, exec_hi, v6); 768 s_nop 0. 76c v_add_nc_u32 v5, s3, v5:
+        // the lane's own slot.
+        words: &[0xBE83_0380, 0x7E0A_0305, 0xBF80_0000],
     },
     // The shadow-mask atlas of the ray-traced local shadows' constant-cost path (issue #2806):
     // 8x8 tiles of bytes that the tiled lighting (TL_PS_*, e.g. 1cd9bc634417a981) reads as a
