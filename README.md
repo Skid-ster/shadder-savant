@@ -29,7 +29,9 @@ The frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLi
 | `feat/stream-budget-cap` | `b25f106` | conformance runner: synthetic RDNA2 program -> DXIL -> per-dword compare against CPU references on WARP and the card |
 | `perf/translator-locks` | `7d04611` | keep driver work off translating threads (base of the above) |
 
-All Rust suites are green (`larp-gpu`: 601 passed at `11fd25d` / `dfb8699` - the earlier 568 figure is stale; `larp-loader`: 35 passed).
+The table lists the early patches only - the full, current commit list with every measurement lives in [SAVANT.md](SAVANT.md).
+
+All Rust suites are green (`larp-gpu`: 623 passed at `db35a5b`; `larp-shader`: 194 passed (`llvm_names` needs an external corpus); `larp-formats`: 83; `larp-weather`: 44; `larp-settings-core`: 45; `larp-loader`: 35). The older 568/601 figures are stale.
 
 ### Measured notes (the short version)
 
@@ -37,7 +39,8 @@ All Rust suites are green (`larp-gpu`: 601 passed at `11fd25d` / `dfb8699` - the
 - The famous **28.15 fps reference is dead** - the exact settings re-measured at 26.45 median. Run-to-run spread is +/-3-4 fps and dominates small knobs.
 - `LARP_DEFER_LISTS=0` and 12 in-world workers each lower *median* prep by ~25% in both run orders, but fps medians did not improve and the hitch tail got heavier - not adopted as a default.
 - Per-draw prep (us/draw) is the honest comparator across runs: ~3.0-4.6 us/draw depending on config and machine state.
-- Shader translation is dominated by lowering: lower ~52%, bitcode ~26%, structure ~13%, so lowering plus its optimiser is ~78% of a translation (`9dd6d84`).
+- Shader translation was dominated by lowering: lower ~52%, bitcode ~26%, structure ~13% (`9dd6d84`). After the descriptor-use precompute (`6244372`) and the lazy wave-uniform set (`6a46293`), lead runs put lower at ~36% and bitcode at ~30% - shares drift run to run on a noisy machine, so treat them as direction, not constants.
+- Upstream adoption: this fork ports selected work from `larp-more-better` v0.8.1 (XMA carry/resume + SIMD IMDCT, varied weather, BVH far-slack, settings core, WDDM residency priorities, RT scratch, validator fallback, const-assumption API) and implements two PortWatch project ideas itself (JustCity-style ask-join cost model, vodka-style upload slab). Every port is default-off or behaviour-preserving until an in-game A/B proves it. Details in [SAVANT.md](SAVANT.md).
 
 ### Known issues and struggles
 
