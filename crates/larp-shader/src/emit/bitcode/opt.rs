@@ -3350,7 +3350,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].is_constant_table() => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -13360,5 +13360,43 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn a_private_global_load_is_not_hoisted_out_of_a_loop_that_stores_to_it() {
+        // A thread's own variable (`private_global`) has an initializer but is
+        // written, so its load is memory, not a constant table: hoisting it out
+        // of a loop that stores to it would read the value from before the loop.
+        let mut m = Module::default();
+        let (entry, header, body, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let i32t = m.int(32);
+        let pg = m.private_global("phi0", i32t);
+        let keep_going = m.global("varying", i32t, 3);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        m.terminate(entry, Term::Br(header));
+        let cond = m.load(header, keep_going);
+        let stop = m.cmp(header, pred::NE, cond, zero);
+        m.terminate(header, Term::CondBr(stop, body, exit));
+        m.store(body, pg, one);
+        let x = m.load(body, pg);
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+        let in_block = |m: &Module, b: usize| {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Load(p) if p == pg))
+                .count()
+        };
+        assert_eq!(in_block(&m, body), 1);
+        m.optimise(REUSE);
+        assert_eq!(
+            in_block(&m, body),
+            1,
+            "the load of a written private global must stay in the loop, after the store"
+        );
+        assert_eq!(in_block(&m, entry), 0, "it must not be hoisted to the preheader");
+        let _ = x;
     }
 }

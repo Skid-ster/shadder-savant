@@ -123,6 +123,15 @@ struct Global {
     private: bool,
 }
 
+impl Global {
+    /// A constant table: initialised and never written. A thread's own
+    /// variable (`private_global`) is initialised too but is stored to, so a
+    /// load from it reads memory, not a constant.
+    fn is_constant_table(&self) -> bool {
+        self.init.is_some() && !self.private
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
