@@ -28,6 +28,7 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+larp-weather.workspace = true
 tracing.workspace = true
 
 [features]
@@ -39,6 +40,7 @@ diagnostics = [
     "larp-hle/diagnostics",
     "larp-loader/diagnostics",
     "larp-shader/diagnostics",
+    "larp-weather/diagnostics",
 ]
 # A Tracy profiler client (`larp-tracy`): zones, frame marks, plots and
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
