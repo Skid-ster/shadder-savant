@@ -1,6 +1,6 @@
 # SHADDER v10.0 — Next-Gen PC Runtime & Launcher
 
-> **This fork: Shadder Savant.** Tuned, patched and measured for one machine. The upstream feature list below is unchanged; everything fork-specific lives here and in [SAVANT.md](SAVANT.md).
+> **This fork: Shadder Savant - UNOFFICIAL.** Not affiliated with SHADDER, its authors, larp-more-better or any upstream project. It is tuned, patched and measured on **one machine** (the hardware below), so it may not help - and can even hurt - on other hardware. Everything here is built on a best-effort basis with no support guarantee. The upstream feature list below is unchanged; everything fork-specific lives here and in [SAVANT.md](SAVANT.md).
 
 ## Shadder Savant - what this fork is
 
