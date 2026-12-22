@@ -6,7 +6,44 @@ use super::int_image_load_tests::{
 };
 use crate::emit::validator::Validator;
 use crate::ir;
-use crate::native::{HwStage, StageIo};
+use crate::native::{HwStage, RootType, StageIo};
+
+// A constant assumption for a root-constant dword a plain translation already
+// read must be used when the program is specialized: `translate_with_const_assumptions`
+// reports how many lookups hit it, and without the wiring in `Lower` it is none.
+#[test]
+fn a_constant_assumption_is_used_by_lowering() {
+    let Ok(dir) = std::env::var("LARP_SHADER_CORPUS") else { return };
+    use crate::emit::{
+        ConstAssumption, ConstAssumptions, ConstKind, translate, translate_with_const_assumptions,
+    };
+    let mut tried = 0;
+    for entry in std::fs::read_dir(&dir).expect("the corpus directory") {
+        let path = entry.expect("a corpus entry").path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(shader) = translate(&bytes) else { continue };
+        let Some(u) = shader.user_data.iter().find(|u| u.root == RootType::Constants) else {
+            continue;
+        };
+        tried += 1;
+        if tried > 40 {
+            break;
+        }
+        let assumptions = ConstAssumptions::new(vec![ConstAssumption {
+            kind: ConstKind::Ud,
+            table_slot: u.slot,
+            ud_index: 0,
+            entry_idx: 0,
+            byte_off: u.dword,
+            value: 0x1234_5678,
+        }]);
+        let (_, hits) = translate_with_const_assumptions(&bytes, &assumptions);
+        if hits > 0 {
+            return;
+        }
+    }
+    assert_eq!(tried, 0, "no constant assumption was used in {tried} shaders with root constants");
+}
 
 // Evaluate the short, straight-line expressions emitted by the two helpers
 // below. LLVM operand IDs count back from the next value. Keep raw bits so

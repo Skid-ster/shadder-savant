@@ -4942,7 +4942,7 @@ impl<'a> Lower<'a> {
             None => {}
         }
         if let Some(&(param, dword)) = self.params.get(&v) {
-            let val = self.user(param, dword);
+            let val = self.user_folded(param, dword);
             self.vals.insert(v, val);
             return Ok(val);
         }
@@ -5054,6 +5054,21 @@ impl<'a> Lower<'a> {
             },
         );
         Val::I32(self.user_at(index))
+    }
+
+    /// [`Self::user`] with a constant assumption applied: a root-constant dword
+    /// the caller knows across a draw set is replaced by that value so the
+    /// code that reads it folds ([`super::const_fold`]). Nothing else changes.
+    fn user_folded(&mut self, param: usize, dword: u32) -> Val {
+        let val = self.user(param, dword);
+        let rp = self.x.native.layout[param];
+        if rp.root != RootType::Constants || !matches!(val, Val::I32(_)) {
+            return val;
+        }
+        match super::const_fold::ud_value(rp.slot, dword) {
+            Some(value) => Val::I32(self.s.m.i32(value)),
+            None => val,
+        }
     }
 
     /// The user-data index that is dword 0 of the host's user data: 0, or
@@ -9300,7 +9315,67 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A scalar memory instruction: lowered as usual, then, with constant
+    /// assumptions in scope, a constant buffer load whose descriptor is a
+    /// fixed entry of a root table has its dwords replaced by the assumed
+    /// values ([`Self::folded_constants`]).
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        self.smem_lowered(inst, site)?;
+        if super::const_fold::active()
+            && let Some((code, folds)) = self.folded_constants(inst, site)
+        {
+            for (k, value) in folds {
+                let x = self.s.m.i32(value);
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// The assumed values of a constant buffer load's dwords, when the
+    /// descriptor's address is a fixed entry of a root table: the register the
+    /// load writes and (dword index, value) pairs [`super::const_fold`] holds.
+    fn folded_constants(&self, inst: &Inst, site: Site) -> Option<(u8, Vec<(u8, u32)>)> {
+        let Fields::Smem { data, offset, soffset, .. } = &inst.fields else {
+            return None;
+        };
+        let count: u8 = match inst.name().strip_prefix("s_buffer_load_dword")? {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return None,
+        };
+        let Some(Operand::Scalar { code, .. }) = *data else {
+            return None;
+        };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return None;
+        }
+        let byte = u32::try_from(*offset).ok()?;
+        let Some(&Source::Loaded { load, first: 0 }) = self.descriptors.get(&(site, false)) else {
+            return None;
+        };
+        let a = self.scalar.get(load)?;
+        if a.dynamic.is_some() || a.param == CODE || a.param == MEMORY || a.offset % 32 != 0 {
+            return None;
+        }
+        let rp = self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let entry = u16::try_from(a.offset / 32).ok()?;
+        let folds: Vec<(u8, u32)> = (0..count)
+            .filter_map(|k| {
+                let at = byte.checked_add(4 * u32::from(k))?;
+                super::const_fold::cbv_value(rp.slot, entry, at).map(|v| (k, v))
+            })
+            .collect();
+        (!folds.is_empty()).then_some((code, folds))
+    }
+
+    fn smem_lowered(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
             offset,
@@ -16164,7 +16239,7 @@ impl<'a> Lower<'a> {
                     if !self.vals.contains_key(&arg)
                         && let Some(&(param, dword)) = self.params.get(&arg)
                     {
-                        let val = self.user(param, dword);
+                        let val = self.user_folded(param, dword);
                         self.vals.insert(arg, val);
                     }
                 }
