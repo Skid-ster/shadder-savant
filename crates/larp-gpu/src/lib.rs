@@ -87,6 +87,7 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+mod frame_pace;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
