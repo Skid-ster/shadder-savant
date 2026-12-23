@@ -9670,6 +9670,43 @@ mod picks_tests {
         pending.splice(&mut steps);
         assert_eq!(steps, [10, 11, 20, 25, 30, 40]);
     }
+
+    /// Two slots' looks, from `from` up: distinct slots so each pass's spans
+    /// stand alone.
+    fn two_looks(a: &Arc<u32>, slots: [u32; 2], from: u64) -> Vec<(u32, Option<Picked<u32>>)> {
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(k, slot)| {
+                let at = from + 8 * k as u64;
+                (slot, Some(Picked { copy: Some((a.clone(), at, at + 8)), watch: (at, at + 8), entry: None }))
+            })
+            .collect()
+    }
+
+    /// Two passes beside one list, the second spliced first: the refreshes
+    /// keep the order the inline pass would have made, with a step recorded
+    /// between them staying between them.
+    #[test]
+    fn two_passes_beside_splice_in_inline_order() {
+        let a = Arc::new(1u32);
+        let first_spans = sweep(two_looks(&a, [0, 1], 0));
+        let second_spans = sweep(two_looks(&a, [2, 3], 16));
+
+        // A step the list records between the two passes.
+        let mut steps: Vec<(u32, u64, u64)> = vec![(99, 0, 1)];
+        let first_a = a.clone();
+        let first = crate::aside::Pending::new(0, move || sweep(two_looks(&first_a, [0, 1], 0)));
+        let second_a = a.clone();
+        let second =
+            crate::aside::Pending::new(steps.len(), move || sweep(two_looks(&second_a, [2, 3], 16)));
+        // The second is spliced first, as if it finished first.
+        second.splice(&mut steps);
+        first.splice(&mut steps);
+
+        let expected: Vec<(u32, u64, u64)> = [first_spans, vec![(99, 0, 1)], second_spans].concat();
+        assert_eq!(steps, expected);
+    }
 }
 
 #[cfg(test)]
