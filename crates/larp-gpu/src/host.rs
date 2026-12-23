@@ -12384,6 +12384,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
+        crate::pix3::end_list(&self.list);
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
@@ -12413,6 +12414,7 @@ impl HostList {
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        crate::pix3::begin_list(&self.list, self.id.load(Ordering::Relaxed), self.compute);
     }
 
     /// Once the list's last submission finished, with the list closed: what

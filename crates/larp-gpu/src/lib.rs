@@ -31,6 +31,7 @@ mod byteviews;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;
+mod pix3;
 mod made;
 mod heaps;
 mod refill;
