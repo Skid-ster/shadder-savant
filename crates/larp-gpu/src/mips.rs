@@ -820,6 +820,56 @@ fn free(m: &mut Mips, handle: u64) {
     crate::texevents::handle_released(handle);
 }
 
+// A volume read must supply the entire suffix if a failed or queued change
+// could leave a gap between the requested delta and the shown levels.
+fn level_delta(r: &Record, first: u32) -> (u32, u32) {
+    let before = r.target;
+    if first < before
+        && r.key[0] == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > before)
+            || r.changes.iter().any(|c| c.first > before))
+    {
+        return (first, levels_of(r).max(first));
+    }
+    (first, before.max(first))
+}
+
+// A complete, unshifted 2D read can replace missing retained mips or slices.
+// Keep the normal delta until all replacement pieces have landed.
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    let layout = shape.layout();
+    if offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < layout.desc.mips
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+            || r.changes.front().is_some_and(|front| front.id != c.id))
+    {
+        return (c.first, layout.desc.mips);
+    }
+    c.new
+}
+
+fn missing_pieces(done: &BTreeSet<(u32, u32)>, (first, end): (u32, u32), slices: u32) -> usize {
+    (first..end)
+        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+        .filter(|p| !done.contains(p))
+        .count()
+}
+
+fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
+    c.done.extend(pieces);
+    if new.1 > c.new.1 && missing_pieces(&c.done, new, slices) == 0 {
+        c.new = new;
+    }
+}
+
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
@@ -834,7 +884,8 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let delta = level_delta(r, first);
+        open_change(&mut m.store, r, first, delta);
     });
 }
 
@@ -1185,13 +1236,15 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
+        let i = r.changes.iter().position(|c| c.id == id)?;
+        let c = &r.changes[i];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            let new = read_levels(r, c, &shape, b.offset, b.memory.len);
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
+        r.changes[i].open -= 1;
         advance(&mut m.store, handle, r);
         None
     });
@@ -1265,7 +1318,9 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let layout = shape.layout();
+        let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1782,10 +1837,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_pieces(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -4991,5 +5043,131 @@ mod store_content_tests {
         // Compiles and reads only if `FRAME` is sized past it.
         assert_eq!(FRAME.len(), COUNTS);
         let _ = FRAME[COARSER_RETIRED].load(Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    /// RGBA8, seven mip levels, SW_64KB_S, `slices` slices, showing from
+    /// `first`.
+    fn texture(slices: u32, first: u32) -> Record {
+        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0];
+        let layout = crate::resource::placed_layout(&key).unwrap();
+        Record {
+            range: Range {
+                kind: Kind::InPlace,
+                texinfo: 0,
+                class: 0,
+                desc: key,
+                first,
+                size: layout.size,
+                cpu_read: false,
+                shifted: false,
+                content: Some(Content { path: 3, index: 2 }),
+            },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: first,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        }
+    }
+
+    fn change(shape: Arc<Shape>, new: (u32, u32)) -> Change {
+        Change {
+            id: 0,
+            first: new.0,
+            new,
+            shape: Some(shape),
+            hosted: None,
+            open: 0,
+            issued: false,
+            done: BTreeSet::new(),
+            name: None,
+            found: false,
+            found_hashes: None,
+            hashes: Hashes::new(),
+        }
+    }
+
+    #[test]
+    fn a_full_in_place_read_widens_the_level_set_once_its_pieces_are_in() {
+        for slices in [1, 2] {
+            let r = texture(slices, 2);
+            let levels = levels_of(&r);
+            assert!(levels > 2);
+            let shape = crate::texevents::handle_shape(&r.key, 0).unwrap();
+            let bytes = shape.layout().size as usize;
+
+            // A growth of a handle showing from level 2: levels 0..2 are read
+            // until a whole in-place read replaces the set.
+            let delta = level_delta(&r, 0);
+            assert_eq!(delta, (0, 2));
+            let mut c = change(shape.clone(), delta);
+
+            // A read that does not hold the whole image keeps the delta.
+            assert_eq!(read_levels(&r, &c, &shape, 0, bytes - 1), delta);
+            // A whole, unshifted 2D read may replace every missing level.
+            let new = read_levels(&r, &c, &shape, 0, bytes);
+            assert_eq!(new, (0, levels));
+
+            let mut pieces: Vec<_> = (0..levels).flat_map(|l| (0..slices).map(move |s| (l, s))).collect();
+            let last = pieces.pop().unwrap();
+            record_pieces(&mut c, new, slices, pieces);
+            assert_eq!(c.new, delta, "widened before its last piece landed");
+            record_pieces(&mut c, new, slices, vec![last]);
+            assert_eq!(c.new, new);
+            assert_eq!(missing_pieces(&c.done, new, slices), 0);
+        }
+    }
+
+    #[test]
+    fn only_a_whole_unshifted_in_place_2d_read_of_a_growth_widens() {
+        let mut r = texture(2, 2);
+        let levels = levels_of(&r);
+        let shape = crate::texevents::handle_shape(&r.key, 0).unwrap();
+        let bytes = shape.layout().size as usize;
+        let delta = level_delta(&r, 0);
+        let c = change(shape.clone(), delta);
+
+        // Not a read of the whole image.
+        assert_eq!(read_levels(&r, &c, &shape, 1, bytes), delta);
+        // A shifted range's bytes are not the full description's image.
+        r.range.shifted = true;
+        assert_eq!(read_levels(&r, &c, &shape, 0, bytes), delta);
+        r.range.shifted = false;
+        // A texture found in the store reads for the check alone.
+        let mut found = change(shape.clone(), delta);
+        found.found = true;
+        assert_eq!(read_levels(&r, &found, &shape, 0, bytes), delta);
+        // A volume's read is not the 2D replacement.
+        let mut volume = r;
+        volume.key[0] = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32;
+        let volume_shape = crate::texevents::handle_shape(&volume.key, 0).unwrap();
+        assert_eq!(volume_shape.layout().desc.dimension, larp_formats::texture::Dimension::Tex3d);
+        assert_eq!(read_levels(&volume, &c, &volume_shape, 0, volume_shape.layout().size as usize), delta);
+        assert_eq!(levels, levels_of(&volume));
+    }
+
+    #[test]
+    fn a_volume_read_must_supply_the_whole_suffix() {
+        let mut r = texture(1, 2);
+        r.key[0] = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32;
+        let levels = levels_of(&r);
+        assert!(levels > 2, "the 3D description is not understood");
+        // A failed or queued change could leave a gap below the target: the
+        // volume read supplies every level.
+        assert_eq!(level_delta(&r, 0), (0, levels));
+        // A 2D texture keeps the normal delta.
+        let flat = texture(1, 2);
+        assert_eq!(level_delta(&flat, 1), (1, 2));
     }
 }
