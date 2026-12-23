@@ -205,6 +205,14 @@ enum Command {
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
+    /// Hidden: started by a crashing process to write its memory dump from
+    /// outside it (`larp_loader::crash_dump_helper`, which reads the words).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CrashDump {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        words: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -220,6 +228,13 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // The crash dump's helper loads nothing else: no log, no allocator
+    // tuning, no Direct3D 12 choice, no profiler wait. The crashed process
+    // waits for its exit code. Read before clap, as logging comes first.
+    #[cfg(windows)]
+    if let Some(words) = crash_dump_words() {
+        std::process::exit(larp_loader::crash_dump_helper(&words));
+    }
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
@@ -309,7 +324,19 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        // Reached only if the pre-parse intercept above did not run.
+        #[cfg(windows)]
+        Command::CrashDump { words } => std::process::exit(larp_loader::crash_dump_helper(&words)),
     }
+}
+
+/// The crash dump helper's words after `crash-dump`, when this process was
+/// started as one (`shadder crash-dump ...`). Only the first argument is
+/// looked at, so a title argument of a `run` command is never taken for it.
+#[cfg(windows)]
+fn crash_dump_words() -> Option<Vec<std::ffi::OsString>> {
+    let mut words = std::env::args_os().skip(1);
+    (words.next()? == std::ffi::OsStr::new("crash-dump")).then(|| words.collect())
 }
 
 fn show_config() -> Result<()> {
@@ -363,5 +390,19 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    /// The crash dump's helper takes the words a crashing larp gives it,
+    /// and is not listed in the help.
+    #[cfg(windows)]
+    #[test]
+    fn crash_dump_is_hidden_and_takes_its_words() {
+        let argv = ["shadder", "crash-dump", "kind=small", "pid=4892", "thread=7", "pointers=0x1f0", "process=0x2a4", "file=0x2b0"];
+        let Command::CrashDump { words } = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("not crash-dump");
+        };
+        assert_eq!(words, argv[2..].iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
+        let help = <Cli as clap::CommandFactory>::command().render_help().to_string();
+        assert!(help.contains("nv-profile") && !help.contains("crash-dump"), "{help}");
     }
 }
