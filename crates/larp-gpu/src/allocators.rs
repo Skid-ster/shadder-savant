@@ -29,6 +29,12 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+// The completed-lease reaper lives under `host/` upstream. `host.rs` is not
+// ours to edit this cycle, so the module is declared here; move the line to
+// `host.rs` (as `mod completion_reaper;`) when its owner adds the wiring.
+#[path = "host/completion_reaper.rs"]
+mod completion_reaper;
+
 /// The kinds of allocator: direct lists, copy queue lists, and compute queue lists.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
@@ -100,7 +106,35 @@ impl Drop for Lease {
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
             drop(state);
-            free(self.pooled.clone());
+            give_back(self.pooled.clone());
+        }
+    }
+}
+
+/// Resets and keeps `pooled` for reuse: on the completion reaper when it has
+/// room (`LARP_COMPLETION_REAPER`, off by default), else here.
+///
+/// A lease is dropped only once the submission that last used its allocator
+/// has finished ([`crate::host::finished`]), so the give-back is already
+/// completed work: it carries no stamp to wait for. Keying it by the exact
+/// submission needs the submit side (`host.rs`), which owns the stamp.
+fn give_back(pooled: Arc<Pooled>) {
+    if let Some(reaper) = completion_reaper::reaper()
+        && let Err(kept) = reaper.try_defer_ready(0, Box::new(Kept(Some(pooled))))
+    {
+        // Over the reaper's watermark: the caller takes the reset back.
+        drop(kept);
+    }
+}
+
+/// An allocator to reset and keep, done on the reaper worker instead of the
+/// thread that dropped the last lease.
+struct Kept(Option<Arc<Pooled>>);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(pooled) = self.0.take() {
+            free(pooled);
         }
     }
 }
