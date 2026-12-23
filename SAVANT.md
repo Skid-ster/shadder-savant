@@ -31,6 +31,27 @@ frame is CPU-bound in submission prep on the title thread (`ExecuteCommandLists`
   background CPU contention (subagents/measurements), not thermals (CPU boosts 139-148%) and not a
   RAM leak (pools/modified list clean, ~11.5 GB free when idle).
 
+## Measured 2026-12-23
+
+In-game A/B battery on the one-commit exe `9817BFE9` (same commit both sides, settings restored and
+verified after every leg), graded on matched-draw us/draw under the v2 rule:
+
+| flag | order 1 | order 2 | verdict |
+|---|---|---|---|
+| `LARP_FAST_HEAP_TABLES=1` | -10.2% | -0.7% | HOLD (sign disagrees) |
+| `LARP_V2_DESC_FAST=1` | -3.3% | +2.1% | HOLD (sign disagrees) |
+| `LARP_GUEST_CPU_TOPOLOGY=console` | -4.5% | -1.0% | HOLD (same sign, below margin) |
+| `LARP_RESIDENCY_DEMOTION=1` | -3.1% | -1.3% | REJECT (harness: control draws differed 5.3% > 5% band, pair unmatched) |
+
+- **Noise floor is ~10%, not the assumed 3%.** The FAST_HEAP_TABLES pair was repeated: the same
+  order swung 7.3 and 10.3 points between campaigns (-10.2/-2.9 and -0.7/+9.6). The 6% margin
+  built on a 3% floor is too tight; an honest margin at this magnitude is ~20% or many more
+  repeats per order. Every HOLD above is consistent with pure noise.
+- **No switch was adopted.** GUEST_CPU_TOPOLOGY is the best-supported candidate (four order
+  samples all negative, mean ~-4.2%) but is not an adoption under the rule.
+- Consequence: a single pair cannot decide a micro-port. The battery needs repeats per order (or a
+  steadier workload) before it can decide anything at this magnitude.
+
 ## VODKA 0.9.0 comparison (2026-12-22)
 
 Same completed-game save and settings, 2560x1440, matched draws (~3% apart). Ledger entry
