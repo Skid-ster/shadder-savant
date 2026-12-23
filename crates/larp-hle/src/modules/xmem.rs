@@ -10,8 +10,8 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -893,6 +893,143 @@ impl Drop for Section {
     }
 }
 
+/// The most bytes of sections that wait for the release thread at once
+/// (upstream's queue: 256 MiB, `xmem_release_queue.h:27`). One larger
+/// section may run alone, charged in full until its drop finishes. Past it a
+/// release is made by its caller, as before the thread existed: a release
+/// thread that falls behind must not become a place where memory piles up
+/// unseen.
+const RELEASE_PENDING_MOST: u64 = 256 * MIB as u64;
+/// The most batches that wait for it, whatever their bytes.
+const RELEASE_PENDING_BATCHES: usize = 256;
+
+/// The bytes waiting for the release thread now.
+static RELEASE_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Releases its callers made themselves since the start because it was
+/// behind.
+static RELEASED_INLINE: AtomicU64 = AtomicU64::new(0);
+/// Releases the thread has finished.
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Set once the process must not hand work on any more (a removed device):
+/// what is offered from then on is forgotten, not dropped.
+static RELEASE_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_XMEM_RELEASE_THREAD=1`: whether sections a free takes out of the
+/// mapping table are dropped on a thread of their own instead of the title's.
+/// Off by default: it changes which thread calls `CloseHandle`.
+fn release_thread_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_XMEM_RELEASE_THREAD").is_some_and(|v| v == "1"))
+}
+
+type ReleaseBatch = (Box<dyn std::any::Any + Send>, u64);
+
+/// The release thread and what waits for it ([`release_queue`]): a free's
+/// section is dropped there, after the mapping table's lock is let go,
+/// instead of inside it.
+struct ReleaseQueue {
+    batches: std::sync::mpsc::SyncSender<ReleaseBatch>,
+    pending: &'static AtomicU64,
+    most: u64,
+    stopped: &'static AtomicBool,
+}
+
+impl ReleaseQueue {
+    /// Starts the thread. Up to `most` bytes or one larger batch wait for
+    /// it, counted in `pending`. Once `stopped` it drops nothing more.
+    fn start(
+        most: u64,
+        batches: usize,
+        pending: &'static AtomicU64,
+        stopped: &'static AtomicBool,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReleaseBatch>(batches);
+        std::thread::Builder::new()
+            .name("larp-xmem-release".into())
+            .spawn(move || {
+                while let Ok((gone, bytes)) = rx.recv() {
+                    if stopped.load(Ordering::Acquire) {
+                        std::mem::forget(gone);
+                    } else {
+                        drop(gone);
+                    }
+                    pending.fetch_sub(bytes, Ordering::Release);
+                    let done = RELEASED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done.is_multiple_of(1024) {
+                        tracing::debug!(
+                            released = done,
+                            pending_bytes = pending.load(Ordering::Relaxed),
+                            inline = RELEASED_INLINE.load(Ordering::Relaxed),
+                            "xmem sections released off the title's thread"
+                        );
+                    }
+                }
+            })
+            .inspect_err(|e| tracing::warn!(error = %e, "could not start the xmem release thread"))
+            .ok()?;
+        Some(Self { batches: tx, pending, most, stopped })
+    }
+
+    /// Takes `gone`, `bytes` of section memory, for the release thread. Hands
+    /// it back where the backlog has no room for it, in bytes or in batches:
+    /// the caller releases it. Never waits.
+    fn offer<T: Send + 'static>(&self, gone: T, bytes: u64) -> Option<T> {
+        if self.stopped.load(Ordering::Acquire) {
+            std::mem::forget(gone);
+            return None;
+        }
+        let most = self.most;
+        let room = |pending: u64| pending.checked_add(bytes).filter(|&sum| pending == 0 || sum <= most);
+        if self.pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, room).is_err() {
+            return Some(gone);
+        }
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+        match self.batches.try_send((Box::new(gone), bytes)) {
+            Ok(()) => None,
+            Err(Full((gone, _)) | Disconnected((gone, _))) => {
+                self.pending.fetch_sub(bytes, Ordering::Release);
+                gone.downcast::<T>().ok().map(|gone| *gone)
+            }
+        }
+    }
+}
+
+/// The release thread, if `LARP_XMEM_RELEASE_THREAD=1` and it could be
+/// started.
+fn release_queue() -> Option<&'static ReleaseQueue> {
+    static QUEUE: OnceLock<Option<ReleaseQueue>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            release_thread_on().then(|| {
+                ReleaseQueue::start(
+                    RELEASE_PENDING_MOST,
+                    RELEASE_PENDING_BATCHES,
+                    &RELEASE_PENDING_BYTES,
+                    &RELEASE_STOPPED,
+                )
+            })?
+        })
+        .as_ref()
+}
+
+/// Lets `gone`, `bytes` of section memory, go: on the release thread when
+/// `queue` has room for it, else here (the same drop as before the thread
+/// existed).
+fn release_with<T: Send + 'static>(queue: Option<&ReleaseQueue>, gone: T, bytes: u64) {
+    if let Some(queue) = queue
+        && let Some(gone) = queue.offer(gone, bytes)
+    {
+        RELEASED_INLINE.fetch_add(1, Ordering::Relaxed);
+        drop(gone);
+    }
+}
+
+/// [`release_with`] for a section a free took out of the mapping table.
+fn release_section(section: Arc<Section>) {
+    let bytes = section.2 as u64;
+    release_with(release_queue(), section, bytes);
+}
+
 /// Where a page lives, or what a view starts with: a section and a page
 /// index in it.
 #[derive(Clone)]
@@ -1159,7 +1296,13 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+            // Its section is dropped on the release thread when one runs and
+            // has room ([`release_section`]), else right here as before: the
+            // last reference closes the mapping, which may be slow, and this
+            // holds the mapping table's lock.
+            release_section(page.section);
+        }
     }
     1
 }
@@ -2453,5 +2596,116 @@ mod low4g_cushion_tests {
             0
         );
         assert_eq!(info.State, windows_sys::Win32::System::Memory::MEM_FREE);
+    }
+}
+
+#[cfg(test)]
+mod release_queue_tests {
+    use super::{ReleaseQueue, release_with};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    /// Serializes the tests that charge the shared counters they leak.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn leaked<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
+    /// Says which thread dropped it.
+    struct Probe(mpsc::Sender<(std::thread::ThreadId, Option<String>)>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let thread = std::thread::current();
+            let _ = self.0.send((thread.id(), thread.name().map(str::to_owned)));
+        }
+    }
+
+    /// A started release thread and the counters it charges.
+    fn started(most: u64, batches: usize) -> (ReleaseQueue, &'static AtomicU64, &'static AtomicBool) {
+        let pending = leaked(AtomicU64::new(0));
+        let stopped = leaked(AtomicBool::new(false));
+        (ReleaseQueue::start(most, batches, pending, stopped).expect("the release thread"), pending, stopped)
+    }
+
+    #[test]
+    fn a_release_drops_on_the_release_thread() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (queue, _pending, _stopped) = started(1 << 20, 8);
+        let (tx, rx) = mpsc::channel();
+        assert!(queue.offer(Probe(tx), 10).is_none());
+        let (id, name) = rx.recv_timeout(WAIT).expect("the object was not dropped");
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(name.as_deref(), Some("larp-xmem-release"));
+    }
+
+    #[test]
+    fn without_a_queue_the_object_still_drops_on_the_caller() {
+        let (tx, rx) = mpsc::channel();
+        release_with(None, Probe(tx), 0);
+        let (id, _) = rx.recv_timeout(WAIT).expect("the object was not dropped");
+        assert_eq!(id, std::thread::current().id());
+    }
+
+    #[test]
+    fn the_release_queue_never_blocks_and_hands_back_what_has_no_room() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (queue, pending, _stopped) = started(100, 1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        struct Slow(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+            }
+        }
+        // The one batch the line holds, and 60 of the 100 bytes.
+        assert!(queue.offer(Slow(started_tx, gate_rx), 60).is_none());
+        started_rx.recv_timeout(WAIT).expect("the release thread did not start");
+        assert_eq!(pending.load(Ordering::Acquire), 60);
+        // No room in bytes: handed back to the caller, not waited for.
+        let (tx, rx) = mpsc::channel();
+        let back = queue.offer(Probe(tx), 60).expect("past the byte bound");
+        assert_eq!(pending.load(Ordering::Acquire), 60);
+        drop(back);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().0, std::thread::current().id());
+        // Room in bytes: the one place in the line is taken.
+        let (tx, _rx) = mpsc::channel();
+        assert!(queue.offer(Probe(tx), 40).is_none());
+        assert_eq!(pending.load(Ordering::Acquire), 100);
+        // No place in the line, whatever its bytes: handed back, not counted.
+        let (tx, rx) = mpsc::channel();
+        let back = queue.offer(Probe(tx), 0).expect("past the batch bound");
+        assert_eq!(pending.load(Ordering::Acquire), 100);
+        drop(back);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().0, std::thread::current().id());
+        // The thread catches up: the room comes back.
+        gate_tx.send(()).expect("the release thread is gone");
+        let deadline = std::time::Instant::now() + WAIT;
+        while pending.load(Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < deadline, "the backlog's count never came back");
+            std::thread::yield_now();
+        }
+        let (tx, rx) = mpsc::channel();
+        assert!(queue.offer(Probe(tx), 100).is_none());
+        let (id, name) = rx.recv_timeout(WAIT).expect("the last object was not dropped");
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(name.as_deref(), Some("larp-xmem-release"));
+    }
+
+    #[test]
+    fn a_stopped_release_queue_keeps_what_it_is_offered() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (queue, pending, stopped) = started(100, 4);
+        stopped.store(true, Ordering::Release);
+        let object = std::sync::Arc::new(());
+        assert!(queue.offer(object.clone(), 10).is_none());
+        // Forgotten, not dropped: the process is ending.
+        assert_eq!(std::sync::Arc::strong_count(&object), 2);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
     }
 }
