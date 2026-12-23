@@ -14,6 +14,7 @@ pub mod gfx10;
 pub mod io;
 pub mod ir;
 pub mod native;
+pub mod optally;
 pub mod resource;
 pub mod spill;
 pub mod structure;
@@ -89,6 +90,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("ir.rs"),
         include_str!("lib.rs"),
         include_str!("native.rs"),
+        include_str!("optally.rs"),
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
