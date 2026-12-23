@@ -2248,31 +2248,52 @@ impl<T: StoreTexture> Store<T> {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
-            return;
-        }
-        let frame = crate::frame::current();
+        self.trim_with(
+            crate::frame::current(),
+            crate::cardmem::figures,
+            crate::host::finished,
+            crate::texheap::bytes,
+        );
+    }
+
+    /// [`Store::trim`] with the frame, the card's figures, the last finished
+    /// submission and the heaps' bytes given (the tests supply them). The
+    /// ceiling is cached even with nothing kept, so a later release need not
+    /// query the card on a worker (as upstream does).
+    fn trim_with(
+        &mut self,
+        frame: u64,
+        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+        finished: impl FnOnce() -> u64,
+        heap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
+        let had_kept = !self.kept.is_empty();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
+        let finished = finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
+        let Some(f) = figures() else {
+            if had_kept {
+                premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
+            }
             self.limit = 0;
             self.trim_to_limit(frame);
             return;
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
+        if self.kept.is_empty() {
+            return;
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = heap_bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -2325,7 +2346,13 @@ impl<T: StoreTexture> Store<T> {
         }
         let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        // A texture whose registry entry already left is not free space the
+        // system counts yet, and its bytes were credited when it left: as in
+        // `drop_coarser_kept` and `release_at`, only a not-leaving drop adds
+        // to `going`.
+        if !s.hosted.leaving() {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -4684,6 +4711,118 @@ mod store_content_tests {
         assert_consistent(&store);
         assert!(store.remove_entry(name(4, 1, 0)).is_some_and(|s| s.hosted.unmade()));
         assert_consistent(&store);
+    }
+
+    /// Upstream `576de5a` `replacing_same_name_defers_old_texture_without_
+    /// duplicate_index_entry`, adapted: the replaced texture drops in place
+    /// (no `deferred`), so only the index and the shown texture are asserted.
+    #[test]
+    fn replacing_same_name_keeps_one_index_entry_and_shows_the_new_texture() {
+        let mut store = Store::<FakeTexture>::default();
+        let texture_name = name(3, 7, 6);
+        let old_texture = FakeTexture::made(64);
+        let new_texture = FakeTexture::made(96);
+
+        keep(&mut store, texture_name, &old_texture, 40);
+        enter(&mut store, texture_name, &new_texture, 41);
+
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.by_content.0.get(&(3, 7)).unwrap(), &[6]);
+        assert!(store.by_name.get(&texture_name).unwrap().hosted.same(&new_texture));
+    }
+
+    /// Upstream `576de5a` `budget_eviction_removes_the_source_from_content_
+    /// index`, adapted: `drop_oldest` takes only the frame here.
+    #[test]
+    fn budget_eviction_removes_the_source_from_content_index() {
+        let mut store = Store::<FakeTexture>::default();
+        let texture_name = name(3, 7, 6);
+        let texture = FakeTexture::made(64);
+        keep(&mut store, texture_name, &texture, 50);
+
+        assert_eq!(store.drop_oldest(51), Some(64));
+
+        assert!(!store.by_content.0.contains_key(&(3, 7)));
+        assert_eq!(store.kept_bytes, 0);
+    }
+
+    /// Upstream `576de5a` `release_ignores_a_different_texture_handle`,
+    /// adapted: no `deferred` to assert empty.
+    #[test]
+    fn release_ignores_a_different_texture_handle() {
+        let mut store = Store::<FakeTexture>::default();
+        let texture_name = name(3, 7, 6);
+        let active = FakeTexture::made(64);
+        let other = FakeTexture::made(64);
+
+        enter(&mut store, texture_name, &active, 60);
+        release(&mut store, texture_name, &other, 61);
+
+        assert_eq!(store.by_name.get(&texture_name).unwrap().users, 1);
+        assert_eq!(store.kept_bytes, 0);
+    }
+
+    /// Upstream `576de5a` `unmade_texture_is_not_found_and_release_removes_
+    /// its_index`, adapted: no `deferred` to assert.
+    #[test]
+    fn unmade_texture_is_not_found_and_release_removes_its_index() {
+        let mut store = Store::<FakeTexture>::default();
+        let texture_name = name(3, 7, 6);
+        let unmade = FakeTexture::unmade();
+
+        enter(&mut store, texture_name, &unmade, 70);
+        assert!(store.find(texture_name, &[0; 14], 0).is_none());
+        release(&mut store, texture_name, &unmade, 71);
+
+        assert!(!store.by_name.contains_key(&texture_name));
+        assert!(!store.by_content.0.contains_key(&(3, 7)));
+    }
+
+    /// A texture whose registry entry already left is not free space the
+    /// system counts yet: its drop adds nothing to `going` (its bytes were
+    /// credited when it left). Upstream guards every drop so; `drop_named`
+    /// did not.
+    #[test]
+    fn a_leaving_drop_is_not_credited_as_free_space_again() {
+        let texture_name = name(3, 7, 6);
+        let mut store = Store::<FakeTexture>::default();
+        let leaving = FakeTexture::leaving(64);
+        keep(&mut store, texture_name, &leaving, 40);
+
+        assert_eq!(store.drop_oldest(41), Some(64));
+        assert!(store.going.is_empty(), "a leaving texture's bytes are not counted free again");
+
+        // A made texture's drop is credited, as before.
+        let mut store = Store::<FakeTexture>::default();
+        let made = FakeTexture::made(64);
+        keep(&mut store, texture_name, &made, 42);
+        assert_eq!(store.drop_oldest(43), Some(64));
+        assert_eq!(store.going.back().map(|&(_, frame, bytes)| (frame, bytes)), Some((43, 64)));
+    }
+
+    /// The look caches the ceiling even with nothing kept (upstream does this
+    /// so a later release need not query the card on a worker). `trim`
+    /// returned early while empty, leaving `limit` at 0: the next release
+    /// then dropped a coarser set beside a finer one although the card had
+    /// room.
+    #[test]
+    fn a_look_with_nothing_kept_still_caches_the_ceiling() {
+        let mut store = Store::<FakeTexture>::default();
+        let figures =
+            || Some(crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 });
+        store.trim_with(1, figures, || 0, || None);
+        assert!(store.limit > 0, "the ceiling is cached with nothing kept");
+
+        let fine = name(3, 7, 2);
+        let coarse = name(3, 7, 6);
+        let fine_texture = FakeTexture::made(128);
+        let coarse_texture = FakeTexture::made(64);
+        keep(&mut store, fine, &fine_texture, 2);
+        enter(&mut store, coarse, &coarse_texture, 3);
+        release(&mut store, coarse, &coarse_texture, 4);
+
+        assert!(store.by_name.contains_key(&coarse), "kept: the cached ceiling had room");
+        assert_eq!(store.kept.len(), 2);
     }
 
     /// A seeded mix of enters, releases, finds and drops (the oldest, as a
