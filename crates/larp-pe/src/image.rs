@@ -2,8 +2,7 @@ use object::LittleEndian as LE;
 use object::Object;
 use object::pe::{self, ImageNtHeaders64};
 use object::read::pe::{
-    ExportTarget, ImageNtHeaders, ImageOptionalHeader, Import, ImportTable, ImportThunkList,
-    PeFile64,
+    ImageNtHeaders, ImageOptionalHeader, Import, ImportTable, ImportThunkList, PeFile64,
 };
 
 use crate::layout::{self, dir};
@@ -143,7 +142,7 @@ impl ImageInfo {
             )));
         }
 
-        let sections = file
+        let sections: Vec<SectionInfo> = file
             .section_table()
             .iter()
             .map(|s| SectionInfo {
@@ -156,6 +155,29 @@ impl ImageInfo {
             })
             .collect();
 
+        // The section table is header data we do not otherwise validate: a
+        // section may claim raw data past the end of the file, and every
+        // later `pe_data_at` would silently accept the truncated tail.
+        for section in &sections {
+            if section.file_size == 0 {
+                continue;
+            }
+            let start = u64::from(section.file_offset);
+            let size = u64::from(section.file_size);
+            let Some(end) = start.checked_add(size) else {
+                return Err(PeError::Malformed(format!(
+                    "section '{}' has invalid raw-data bounds",
+                    section.name
+                )));
+            };
+            if end > data.len() as u64 {
+                return Err(PeError::Malformed(format!(
+                    "section '{}' extends beyond file bounds",
+                    section.name
+                )));
+            }
+        }
+
         let dir_present = |index: usize| {
             file.data_directory(index)
                 .is_some_and(|d| d.virtual_address.get(LE) != 0 && d.size.get(LE) != 0)
@@ -166,7 +188,7 @@ impl ImageInfo {
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
-        let exports = parse_exports(&file)?;
+        let exports = parse_exports(&file, opt.image_base())?;
         let tls = parse_tls(&file, data, opt.image_base())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
@@ -325,34 +347,46 @@ fn entries<'data>(
     Ok(entries)
 }
 
-fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
-    let Some(table) = file.export_table()? else {
-        return Ok(Vec::new());
-    };
-    Ok(table
-        .exports()?
-        .into_iter()
-        // An address of 0 marks an unused slot in the address table (a gap
-        // in the ordinals), not an export at the image base.
-        .filter(|e| !matches!(e.target, ExportTarget::Address(0)))
+fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>, PeError> {
+    use object::read::{ExportFlags, ExportTarget as ReadTarget, NameOrOrdinal};
+
+    // The PE-specific table keeps one name per address-table slot, so two
+    // names sharing an ordinal lose all but the last one. The generic
+    // iterator yields every name, then the ordinal-only entries.
+    file.exports()
+        .map_err(|e| PeError::Malformed(format!("export table: {e}")))?
         .map(|e| {
-            let (rva, forward) = match e.target {
-                ExportTarget::Address(rva) => (Some(rva), None),
-                ExportTarget::ForwardByName(d, n) => {
-                    (None, Some(format!("{}.{}", utf8(d), utf8(n))))
-                }
-                ExportTarget::ForwardByOrdinal(d, o) => {
-                    (None, Some(format!("{}.#{}", utf8(d), o.0)))
-                }
+            let e = e.map_err(|e| PeError::Malformed(format!("export: {e}")))?;
+            let ordinal = match e.flags() {
+                ExportFlags::Pe { ordinal } => ordinal.0,
+                _ => 0,
             };
-            ExportInfo {
-                name: e.name.map(utf8),
-                ordinal: e.ordinal.0,
+            let name = match e.name() {
+                NameOrOrdinal::Name(name) => Some(utf8(name)),
+                NameOrOrdinal::Ordinal(_) => None,
+            };
+            let (rva, forward) = match e.target() {
+                // The generic iterator adds the image base to an address.
+                ReadTarget::Address { address } => {
+                    (Some(address.wrapping_sub(image_base) as u32), None)
+                }
+                ReadTarget::Reexport { library, name } => {
+                    let symbol = match name {
+                        NameOrOrdinal::Name(name) => utf8(name),
+                        NameOrOrdinal::Ordinal(ordinal) => format!("#{ordinal}"),
+                    };
+                    (None, Some(format!("{}.{}", utf8(library), symbol)))
+                }
+                _ => (None, None),
+            };
+            Ok(ExportInfo {
+                name,
+                ordinal,
                 rva,
                 forward,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 fn parse_tls(
@@ -399,4 +433,92 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal PE32+ with one `.edata` section at RVA 0x1000 / file 0x200.
+    fn synthetic_image(body: &[u8]) -> Vec<u8> {
+        let mut d = vec![0u8; 0x200];
+        d[0..2].copy_from_slice(b"MZ");
+        d[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        d[0x40..0x44].copy_from_slice(b"PE\0\0");
+        d[0x44..0x46].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        d[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        d[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
+        d[0x56..0x58].copy_from_slice(&0x2022u16.to_le_bytes());
+        let opt = 0x58;
+        d[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        d[opt + 24..opt + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes());
+        d[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        d[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        d[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        d[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        d[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        d[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+        d[opt + 116..opt + 120].copy_from_slice(&0x80u32.to_le_bytes());
+        let sec = opt + 240;
+        d[sec..sec + 6].copy_from_slice(b".edata");
+        d[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        d[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        d[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        d[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        d.extend_from_slice(body);
+        d.resize(0x400, 0);
+        d
+    }
+
+    #[test]
+    fn section_raw_data_beyond_file_is_rejected() {
+        let mut data = synthetic_image(&[]);
+        // Section header at optional header + 240; SizeOfRawData is +16.
+        let sec = 0x58 + 240;
+        data[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        let err = ImageInfo::parse(&data).expect_err("out-of-bounds section must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(ref m) if m.contains("bounds")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn export_names_preserve_shared_ordinals_and_skip_empty_slots() {
+        let mut body = [0u8; 0x100];
+        let mut put32 = |at: usize, v: u32| body[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put32(12, 0x1040);
+        put32(16, 1);
+        put32(20, 3);
+        put32(24, 3);
+        put32(28, 0x1028);
+        put32(32, 0x1034);
+        put32(36, 0x1048);
+        put32(0x28, 0x1200);
+        put32(0x2C, 0);
+        put32(0x30, 0x1204);
+        put32(0x34, 0x1050);
+        put32(0x38, 0x1056);
+        put32(0x3C, 0x105C);
+        body[0x40..0x46].copy_from_slice(b"t.dll\0");
+        body[0x48..0x4E].copy_from_slice(&[0, 0, 0, 0, 2, 0]);
+        body[0x50..0x56].copy_from_slice(b"alpha\0");
+        body[0x56..0x5B].copy_from_slice(b"beta\0");
+        body[0x5C..0x62].copy_from_slice(b"gamma\0");
+
+        let info = ImageInfo::parse(&synthetic_image(&body)).unwrap();
+        let exports: Vec<_> = info
+            .exports
+            .iter()
+            .map(|e| (e.name.as_deref(), e.ordinal, e.rva))
+            .collect();
+        assert_eq!(
+            exports,
+            [
+                (Some("alpha"), 1, Some(0x1200)),
+                (Some("beta"), 1, Some(0x1200)),
+                (Some("gamma"), 3, Some(0x1204)),
+            ]
+        );
+    }
 }
