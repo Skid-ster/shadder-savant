@@ -2813,16 +2813,39 @@ impl Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// The v2 dedup (`crate::list::v2_bind`), once `LARP_V2_BIND_DEDUP` turns
+    /// it on. Never dropped back to `had`, which stops being kept then.
+    fast: Option<crate::list::v2_bind::FastSent>,
 }
 
 impl Sent {
+    /// Turns the v2 dedup on if the flag asks for it. Once on it stays on for
+    /// this state, so the legacy `had` (not updated meanwhile) is never read
+    /// with stale knowledge.
+    #[inline]
+    fn ensure_fast(&mut self) {
+        if self.fast.is_none() && crate::list::v2_bind::enabled() {
+            self.fast = Some(crate::list::v2_bind::FastSent::new());
+        }
+    }
+
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
+        self.ensure_fast();
+        if let Some(fast) = self.fast.as_mut() {
+            fast.begin(compute);
+            return;
+        }
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
+        self.ensure_fast();
+        if let Some(fast) = self.fast.as_mut() {
+            fast.forget(compute, param, Arg::Constants as u8);
+            return;
+        }
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
         }
@@ -2847,13 +2870,20 @@ impl Sent {
     #[inline]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
+        self.ensure_fast();
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        let emit = if let Some(fast) = self.fast.as_mut() {
+            fast.check_and_update_slot(compute, param, kind as u8, value)
+        } else {
+            let had = self.at(compute, param);
+            let emit = (had.kind, had.value) != (kind as u8, value);
+            (had.kind, had.value) = (kind as u8, value);
+            emit
+        };
+        if !emit {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2881,6 +2911,25 @@ impl Sent {
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
+        self.ensure_fast();
+        if let Some(fast) = self.fast.as_mut() {
+            let Some((first, count)) = fast.check_and_update_constants(compute, param, Arg::Constants as u8, values)
+            else {
+                add(N::RootConstantsSame, 1);
+                return;
+            };
+            add(N::RootConstants, 1);
+            let l = &list.list;
+            // SAFETY: the caller's; the span lies within `values`.
+            unsafe {
+                if compute {
+                    l.SetComputeRoot32BitConstants(param, count as u32, values.as_ptr().add(first).cast(), first as u32);
+                } else {
+                    l.SetGraphicsRoot32BitConstants(param, count as u32, values.as_ptr().add(first).cast(), first as u32);
+                }
+            }
+            return;
+        }
         let had = self.at(compute, param);
         if had.kind == Arg::Constants as u8 {
             let prev = had.words();
