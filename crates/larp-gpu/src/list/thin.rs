@@ -492,9 +492,53 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>>
     ready.remove(index)
 }
 
-fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool) -> Option<Arc<Recording>> {
+/// Queued recordings a size-first pick looks at: enough to find a long one
+/// without walking the whole backlog.
+const EARLY_LARGE_SCAN: usize = 8;
+/// Chunks a recording needs left before it is worth taking ahead of the front
+/// (1536 words, vodka's threshold, at [`CHUNK`] words a chunk).
+const EARLY_LARGE_CHUNKS: u64 = (1536 / CHUNK) as u64;
+
+/// Chunks handed over to it and not translated yet.
+fn remaining_chunks(r: &Recording) -> u64 {
+    r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed))
+}
+
+/// The place in `ready` of a recording whose remaining work is worth taking
+/// before the front: the largest of the first [`EARLY_LARGE_SCAN`] that is at
+/// least [`EARLY_LARGE_CHUNKS`] and at least twice the front's. A reduced,
+/// chunk-granular EarlyLarge (vodka v0.9.0 thin.rs:844-873): we count chunks,
+/// not words, and keep no scan state. None when the front is demanded, so a
+/// submission's list is never passed over.
+fn early_large(ready: &VecDeque<Arc<Recording>>) -> Option<usize> {
+    let front = remaining_chunks(ready.front()?);
+    if ready.front()?.demanded() {
+        return None;
+    }
+    let mut best = None;
+    let mut largest = 0;
+    for (i, r) in ready.iter().take(EARLY_LARGE_SCAN).enumerate() {
+        // The front is the baseline, and an abandoned recording runs no more.
+        if i == 0 || r.abandoned.load(Acquire) {
+            continue;
+        }
+        let chunks = remaining_chunks(r);
+        if chunks >= EARLY_LARGE_CHUNKS && chunks / 2 >= front && chunks > largest {
+            best = Some(i);
+            largest = chunks;
+        }
+    }
+    best
+}
+
+fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
     if submitting && let Some(required) = take_required(ready) {
         return Some(required);
+    }
+    // Only a worker picking background work reorders it; a submission's pick
+    // stays FIFO (after its required lists).
+    if by_size && !submitting && let Some(index) = early_large(ready) {
+        return ready.remove(index);
     }
     ready.pop_front()
 }
@@ -674,6 +718,12 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// A submission or another thread is waiting for it (vodka's `demanded`,
+    /// without its `planned`): it goes before speculative work.
+    fn demanded(&self) -> bool {
+        self.required.load(Acquire) || self.waiters.load(Acquire) != 0
     }
 
     /// The list of ours it went to (null: none yet).
@@ -991,7 +1041,7 @@ fn start() {
                 let mut recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
+                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0, largest_first()) {
                             break r;
                         }
                         IDLE.fetch_add(1, Relaxed);
@@ -2166,12 +2216,58 @@ mod scheduler_tests {
         let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
         let mut fifo = queue.clone();
         for expected in [&b, &d, &a, &c] {
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, true).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut queue, true, false).unwrap(), expected));
         }
         assert!(queue.is_empty());
         for expected in [&a, &b, &c, &d] {
-            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false).unwrap(), expected));
+            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, false).unwrap(), expected));
         }
+    }
+
+    /// A recording with `chunks` handed over and none translated yet.
+    fn sized(chunks: u64) -> Arc<Recording> {
+        let r = job(false);
+        r.handed.store(chunks, Release);
+        r
+    }
+
+    #[test]
+    fn early_large_takes_a_dominating_big_recording() {
+        let [small, big, small2] = [sized(1), sized(6), sized(2)];
+        let mut queue = VecDeque::from([small.clone(), big.clone(), small2.clone()]);
+        // Not submitting, size-first on: `big` is >= 4 chunks and >= 2x the front.
+        let picked = take_ready(&mut queue, false, true).unwrap();
+        assert!(Arc::ptr_eq(&picked, &big));
+        assert_eq!(queue.len(), 2);
+        assert!(Arc::ptr_eq(&queue[0], &small));
+        assert!(Arc::ptr_eq(&queue[1], &small2));
+    }
+
+    #[test]
+    fn early_large_is_off_unless_size_first_is_on() {
+        let [small, big] = [sized(1), sized(6)];
+        let mut queue = VecDeque::from([small.clone(), big]);
+        assert!(Arc::ptr_eq(&take_ready(&mut queue, false, false).unwrap(), &small));
+    }
+
+    #[test]
+    fn early_large_leaves_a_demanded_front() {
+        let [small, big] = [sized(1), sized(6)];
+        small.waiters.store(1, Release);
+        let mut queue = VecDeque::from([small.clone(), big]);
+        assert!(Arc::ptr_eq(&take_ready(&mut queue, false, true).unwrap(), &small));
+    }
+
+    #[test]
+    fn early_large_needs_four_chunks_and_twice_the_front() {
+        // 3 chunks: under the 4-chunk floor.
+        let [small, three] = [sized(1), sized(3)];
+        let mut queue = VecDeque::from([small.clone(), three]);
+        assert!(Arc::ptr_eq(&take_ready(&mut queue, false, true).unwrap(), &small));
+        // 5 chunks against a 3-chunk front: not twice it.
+        let [front, five] = [sized(3), sized(5)];
+        let mut queue = VecDeque::from([front.clone(), five]);
+        assert!(Arc::ptr_eq(&take_ready(&mut queue, false, true).unwrap(), &front));
     }
 
     #[test]
