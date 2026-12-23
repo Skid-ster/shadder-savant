@@ -1036,6 +1036,28 @@ public:
     */
     LPCWSTR GetName() const;
 
+    /** \brief larp: the completely empty blocks the pool holds now. The pool releases no
+    block when it empties; the layer releases them with `ReleaseOldestEmptyBlock`. */
+    size_t GetEmptyBlockCount();
+
+    /** \brief larp: when (`GetTickCount64()`, ms) the block that has been completely empty the
+    longest became empty. FALSE if the pool holds no empty block. */
+    BOOL GetOldestEmptySince(UINT64* pSinceMs);
+
+    /** \brief larp: releases the block that has been completely empty the longest, never below
+    the pool's minimum block count. FALSE if it released none. */
+    BOOL ReleaseOldestEmptyBlock();
+
+    /** \brief larp: places a piece in a block this pool already has, never in a new one, the
+    fullest block first, skipping `excludeHeap`, every empty block and every block with fewer
+    than `minTakenBytes` taken. For a texture's move out of a sparse heap. */
+    HRESULT AllocateDenser(
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** ppAllocation);
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.

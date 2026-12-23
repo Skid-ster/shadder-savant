@@ -74,6 +74,8 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 namespace D3D12MA {
 // D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
 extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+// D3D12MemAlloc.cpp: whether a block that empties is kept for the layer to release later.
+extern std::atomic<bool> g_LarpKeepEmptyBlocks;
 }
 
 // `larp_d3d12ma_create`'s flags.
@@ -602,32 +604,20 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
 #endif
     const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(heaps, device, &desc);
     if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
+    UINT64 here = 0;
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        auto was = heaps->taken.find(old_heap);
+        here = was == heaps->taken.end() ? 0 : was->second.taken;
+    }
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    // Only into a heap that holds more than the one it leaves, and never into that heap or an
+    // empty one the layer keeps: the allocator picks the fullest block first there.
+    HRESULT hr = heaps->pools[pool]->AllocateDenser(&in, &info, old_heap, here, &allocation);
     if (FAILED(hr)) return hr;
-    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
-    bool denser = false;
-    try {
-        if (allocation->GetHeap() != old_heap) {
-            std::lock_guard<std::mutex> g(heaps->lock);
-            auto at = heaps->taken.find(allocation->GetHeap());
-            auto was = heaps->taken.find(old_heap);
-            const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
-            const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = there >= here;
-        }
-    } catch (...) {
-        // Nothing holds the allocation yet.
-        allocation->Release();
-        throw;
-    }
-    if (!denser) {
-        allocation->Release();
-        return E_FAIL;
-    }
     *bytes = allocation->GetSize();
     Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) {
@@ -657,4 +647,62 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// The bytes of the pools' completely empty heaps together: how many there are (the pools keep
+// the count, no pass over the heaps) times each pool's heap size.
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
+    UINT64 empty = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (heaps->pools[i]) empty += heaps->pools[i]->GetEmptyBlockCount() * heaps->sizes[i];
+    }
+    return empty;
+}
+
+// The pool holding the heap that has been empty the longest, and when it emptied
+// (`GetTickCount64`, ms); null with no empty heap.
+static D3D12MA::Pool* oldest_empty(Heaps* heaps, UINT64* since, int* pool_of = nullptr) {
+    D3D12MA::Pool* oldest = nullptr;
+    *since = UINT64_MAX;
+    for (int i = 0; i < 5; ++i) {
+        UINT64 at = 0;
+        if (heaps->pools[i] && heaps->pools[i]->GetOldestEmptySince(&at) && at < *since) {
+            oldest = heaps->pools[i];
+            *since = at;
+            if (pool_of) *pool_of = i;
+        }
+    }
+    return oldest;
+}
+
+// How long, in ms, the heap that has been empty the longest has been empty, whichever pool holds
+// it; 0 with none.
+extern "C" UINT64 larp_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    UINT64 since = 0;
+    return oldest_empty(heaps, &since) ? GetTickCount64() - since : 0;
+}
+
+// Gives empty heaps back to the driver until the pools together hold `max_bytes` of them or fewer,
+// the heap that has been empty the longest first, whichever pool holds it (the ceiling is the
+// layer's word, by the card's room), and while the oldest has been empty `idle_ms` at least.
+// A heap is not given back the moment it empties: a late read of the title's in its range is why
+// the pools keep them at all. Answers the bytes released.
+extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 idle_ms) {
+    // From this call on, the pools keep a block that empties until this releases it.
+    D3D12MA::g_LarpKeepEmptyBlocks.store(true, std::memory_order_relaxed);
+    UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+    UINT64 released = 0;
+    for (;;) {
+        UINT64 since = 0;
+        int pool = 0;
+        D3D12MA::Pool* oldest = oldest_empty(heaps, &since, &pool);
+        if (oldest == nullptr) break;
+        const bool idle = idle_ms != UINT64_MAX && GetTickCount64() - since >= idle_ms;
+        if (empty <= max_bytes && !idle) break;
+        if (!oldest->ReleaseOldestEmptyBlock()) break;
+        const UINT64 bytes = heaps->sizes[pool];
+        empty -= (std::min)(empty, bytes);
+        released += bytes;
+    }
+    return released;
 }
