@@ -26,6 +26,7 @@ use crate::hostmem::Pool;
 mod cardwait;
 mod sweepfree;
 pub(crate) mod sendprep;
+mod vblanks;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -15008,6 +15009,8 @@ pub(crate) fn vsync_requested() -> bool {
 /// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
 /// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
 /// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
+/// With `LARP_VBLANK_HOLD=1` (off by default), a cap that divides the refresh
+/// presents for exactly that many refreshes ([`vblanks`]).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     if vsync_requested() {
         if crate::streamline::active()
@@ -15021,10 +15024,14 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
                      (is_vsync_support_available=false); falling back to sync_interval=0 without tearing"
                 );
             }
+            vblanks::remember(1);
             return (0, DXGI_PRESENT(0));
         }
-        return (1, DXGI_PRESENT(0));
+        let held = vblanks::held_now();
+        vblanks::remember(held);
+        return (vblanks::effective_sync(1, held), DXGI_PRESENT(0));
     }
+    vblanks::remember(1);
     (0, present_flags())
 }
 
@@ -15957,6 +15964,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            vblanks::drain(&p.swap_chain);
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
