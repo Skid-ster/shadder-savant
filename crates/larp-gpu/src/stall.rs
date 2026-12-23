@@ -15,6 +15,17 @@
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! While the submitting thread is genuinely stuck, a second thread
+//! ([`keep_lease`]) leases out a feed of the title's watchdog
+//! ([`feeds_title_watchdog`], taken by `crate::pipeline::make`'s feeder): the
+//! title ends the run after 30 s without a heartbeat, and a stall in the
+//! driver can outlast that. Feeding starts two seconds into a submission
+//! (preparing it, or waiting for the card), renews a one-second lease while it
+//! lasts, and stops at 120 s without a frame: a real hang still ends the run,
+//! and the report above still says what was waiting. After five seconds
+//! preparing a submission with the card's memory past larp's target, spare
+//! card memory is trimmed once per stall (`crate::heaps`).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -199,7 +210,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
-    s.since.store(coarse(), Relaxed);
+    s.since.store(noted_since(Doing::from(before.0), before.2, what, coarse()), Relaxed);
     s.what.store(what as u32, Relaxed);
     Noted { before: Some(before), zone }
 }
@@ -244,14 +255,24 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
-/// Starts the thread that watches for stalls, once.
+/// Whether the stall's report is due at `s` seconds without a frame, having
+/// said `said` reports of it already (`after` is `LARP_STALL_S`; 0: never).
+fn reports(said: u64, s: u64, after: u64) -> bool {
+    after != 0 && ((said == 0 && s >= after) || (said == 1 && s >= 3 * after))
+}
+
+/// Starts the threads that watch for stalls and feed the title's watchdog
+/// during one, once. The lease runs even with the report off
+/// (`LARP_STALL_S=0`): the two are separate.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
-        return;
-    }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
+        let _ = std::thread::Builder::new().name("larp-stall-lease".into()).spawn(keep_lease);
+        let _ = std::thread::Builder::new().name("larp-card-sample".into()).spawn(sample_card);
+        if after_s() == 0 {
+            return;
+        }
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -260,7 +281,6 @@ pub(crate) fn start() {
             let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
@@ -268,7 +288,7 @@ pub(crate) fn start() {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                if reports(said, s, after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if said == 1 {
@@ -396,5 +416,354 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The feed of the title's watchdog during a submission stall.
+
+/// A submission stuck this long is fed.
+const FEED_AFTER_MS: u64 = 2_000;
+/// A submission preparing this long with the card past target trims once.
+const TRIM_AFTER_MS: u64 = 5_000;
+/// The most fed without a frame: the title's watchdog still ends a real hang.
+const FEED_CAP_MS: u64 = 120_000;
+/// How long one feed lasts; renewed every 100 ms while the stall holds.
+const FEED_LEASE_MS: u64 = 1_000;
+/// How often the card's memory is sampled.
+const SAMPLE_EVERY_MS: u64 = 500;
+/// A sample older than this says nothing.
+const SAMPLE_FRESH_MS: u64 = 2_000;
+/// A sample that has not returned this long is stuck (the query blocking).
+const QUERY_STUCK_MS: u64 = 2_000;
+
+/// Until when the title's watchdog is fed ([`feeds_title_watchdog`]).
+static FEED_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's watchdog is fed by the stall's lease now.
+pub(crate) fn feeds_title_watchdog() -> bool {
+    leased(FEED_UNTIL.load(Relaxed), now_ms())
+}
+
+fn leased(until: u64, now: u64) -> bool {
+    now < until
+}
+
+/// What the card-memory sample says ([`Sample::pressure`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pressure {
+    #[default]
+    None,
+    PastTarget,
+    QueryStuck,
+}
+
+/// The card's memory as one thread samples it, so the lease thread never
+/// blocks in the system's (or the driver's) query.
+struct Sample {
+    started: AtomicU64,
+    done: AtomicU64,
+    past: AtomicU64,
+}
+
+impl Sample {
+    const fn new() -> Sample {
+        Sample { started: AtomicU64::new(0), done: AtomicU64::new(0), past: AtomicU64::new(0) }
+    }
+
+    fn begin(&self, now: u64) {
+        self.started.store(now, Relaxed);
+    }
+
+    fn end(&self, past: Option<bool>, now: u64) {
+        self.past.store(past.map_or(0, |p| 1 + u64::from(p)), Relaxed);
+        self.done.store(now, std::sync::atomic::Ordering::Release);
+    }
+
+    fn pressure(&self, now: u64) -> Pressure {
+        let done = self.done.load(std::sync::atomic::Ordering::Acquire);
+        let started = self.started.load(Relaxed);
+        if started > done && now.saturating_sub(started) >= QUERY_STUCK_MS {
+            return Pressure::QueryStuck;
+        }
+        if done != 0 && self.past.load(Relaxed) == 2 && now.saturating_sub(done) <= SAMPLE_FRESH_MS {
+            Pressure::PastTarget
+        } else {
+            Pressure::None
+        }
+    }
+}
+
+static SAMPLE: Sample = Sample::new();
+
+fn sample_card() {
+    loop {
+        SAMPLE.begin(now_ms());
+        let past = past_target_now();
+        SAMPLE.end(past, now_ms());
+        std::thread::sleep(std::time::Duration::from_millis(SAMPLE_EVERY_MS));
+    }
+}
+
+/// Whether the card's memory is past the layer's target now (`None`: the
+/// system reports no figures).
+fn past_target_now() -> Option<bool> {
+    crate::cardmem::figures().map(|f| f.used > f.target())
+}
+
+/// What one tick of the lease looked at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Seen {
+    now_ms: u64,
+    frame_moved: bool,
+    frameless_ms: u64,
+    phase: u64,
+    phase_ms: u64,
+    pressure: Pressure,
+    card_ms: u64,
+}
+
+/// What one tick asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Steps {
+    feed_until: u64,
+    trim: bool,
+    began: bool,
+    capped: bool,
+    ended: bool,
+}
+
+/// The state of one stall, from the last frame to the next.
+#[derive(Default)]
+struct SubmissionStall {
+    fed: bool,
+    trimmed: bool,
+    capped: bool,
+}
+
+impl SubmissionStall {
+    fn see(&mut self, seen: Seen) -> Steps {
+        let mut steps = Steps::default();
+        if seen.frame_moved {
+            steps.ended = self.fed;
+            *self = Self::default();
+            return steps;
+        }
+        if !matches!(seen.phase, 1 | 2) || seen.phase_ms < FEED_AFTER_MS {
+            return steps;
+        }
+        if seen.phase == 1 && seen.phase_ms >= TRIM_AFTER_MS && seen.pressure == Pressure::PastTarget && !self.trimmed {
+            self.trimmed = true;
+            steps.trim = true;
+        }
+        if seen.frameless_ms >= FEED_CAP_MS {
+            steps.capped = self.fed && !self.capped;
+            self.capped = true;
+            return steps;
+        }
+        if seen.pressure != Pressure::None || seen.card_ms >= FEED_AFTER_MS {
+            steps.began = !self.fed;
+            self.fed = true;
+            steps.feed_until = seen.now_ms + FEED_LEASE_MS.min(FEED_CAP_MS - seen.frameless_ms);
+        }
+        steps
+    }
+}
+
+/// The lease thread's state: the stall since the last frame, and where the
+/// lease is stored.
+struct Lease<'a> {
+    stall: SubmissionStall,
+    frame: u64,
+    since: u64,
+    until: &'a AtomicU64,
+}
+
+impl<'a> Lease<'a> {
+    fn new(frame: u64, now: u64, until: &'a AtomicU64) -> Lease<'a> {
+        Lease { stall: SubmissionStall::default(), frame, since: now, until }
+    }
+
+    fn tick(&mut self, now: u64, frame: u64, submitting: (u64, u64), pressure: Pressure, card_ms: u64) -> Steps {
+        let frame_moved = frame != self.frame;
+        let (phase, phase_ms) = submitting;
+        let seen = Seen { now_ms: now, frame_moved, frameless_ms: now.saturating_sub(self.since), phase, phase_ms, pressure, card_ms };
+        if frame_moved {
+            (self.frame, self.since) = (frame, now);
+        }
+        let steps = self.stall.see(seen);
+        self.until.store(steps.feed_until, Relaxed);
+        tell(seen, steps);
+        steps
+    }
+}
+
+fn keep_lease() {
+    let mut lease = Lease::new(crate::frame::current(), now_ms(), &FEED_UNTIL);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = now_ms();
+        COARSE.store(now, Relaxed);
+        lease.tick(
+            now,
+            crate::frame::current(),
+            crate::host::submitting_phase(),
+            SAMPLE.pressure(now),
+            card_ms(now, slot_notes()),
+        );
+    }
+}
+
+fn tell(seen: Seen, steps: Steps) {
+    let known = crate::pipeline::title_watchdog_known();
+    let phase = if seen.phase == 1 { "preparing a submission" } else { "waiting for the card to run a submission" };
+    let why = match seen.pressure {
+        Pressure::PastTarget => "the card's memory past larp's target under the system's budget".to_owned(),
+        Pressure::QueryStuck => "the system's video memory query stuck for 2 s or more".to_owned(),
+        Pressure::None => format!("the card's driver busy for {} ms", seen.card_ms),
+    };
+    if steps.began && known {
+        tracing::warn!(
+            "stall: the submitting thread has been {phase} for {} ms with {why}; feeding the title's watchdog for up \
+             to {} s without a frame",
+            seen.phase_ms,
+            FEED_CAP_MS / 1000
+        );
+    }
+    if steps.trim {
+        // Once per stall, on a thread of its own: releasing a heap may block
+        // in the driver for tens of milliseconds.
+        let spawned = std::thread::Builder::new().name("larp-spill-trim".into()).spawn(|| {
+            // It trims only under a tight budget and past target (`crate::heaps`).
+            crate::heaps::trim_idle_card_spare();
+            tracing::info!("stall: the stalled submission's spare-memory trim is done");
+        });
+        let what = match spawned {
+            Ok(_) => "trimming spare card memory now".to_owned(),
+            Err(e) => format!("no thread could be made to trim on ({e})"),
+        };
+        tracing::warn!(
+            "stall: the submitting thread has been {phase} for {} ms with the card's memory past larp's target under \
+             the system's budget; {what}",
+            seen.phase_ms
+        );
+    }
+    if steps.capped && known {
+        tracing::warn!(
+            "stall: no frame for {} s; this stall no longer feeds the title's watchdog, which ends the run unless \
+             frames resume",
+            seen.frameless_ms / 1000
+        );
+    }
+    if steps.ended && known {
+        tracing::info!(
+            "stall: frames resumed after {} ms without one; the title's watchdog was fed through it",
+            seen.frameless_ms
+        );
+    }
+}
+
+/// Whether `doing` is a wait for the card (the driver call or the fence).
+fn waits_on_card(doing: Doing) -> bool {
+    matches!(doing, Doing::CardWait)
+}
+
+/// A wait noted over another keeps the earlier start when both are the
+/// card's: the driver call around a fence wait is one wait.
+fn noted_since(before: Doing, before_since: u64, what: Doing, now: u64) -> u64 {
+    if waits_on_card(before) && waits_on_card(what) { before_since } else { now }
+}
+
+fn slot_notes() -> impl Iterator<Item = (Doing, u64)> {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken].iter().map(|s| (Doing::from(s.what.load(Relaxed)), s.since.load(Relaxed)))
+}
+
+/// How long the card has been busy: its oldest wait noted.
+fn card_ms(now: u64, notes: impl Iterator<Item = (Doing, u64)>) -> u64 {
+    notes.filter(|&(doing, _)| waits_on_card(doing)).map(|(_, since)| now.saturating_sub(since)).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stalled(now: u64, frameless: u64, phase: u64, phase_ms: u64, pressure: bool, card: u64) -> Seen {
+        let pressure = if pressure { Pressure::PastTarget } else { Pressure::None };
+        Seen { now_ms: now, frame_moved: false, frameless_ms: frameless, phase, phase_ms, pressure, card_ms: card }
+    }
+
+    #[test]
+    fn a_stall_past_two_seconds_is_fed_on_a_one_second_lease() {
+        let mut stall = SubmissionStall::default();
+        // Before two seconds, between submissions, or with the card idle: nothing is fed.
+        assert_eq!(stall.see(stalled(10_000, 10_000, 1, 1_999, true, 10_000)), Steps::default());
+        assert_eq!(stall.see(stalled(10_000, 10_000, 0, 10_000, true, 10_000)), Steps::default());
+        assert_eq!(stall.see(stalled(10_000, 10_000, 1, 4_000, false, 1_999)), Steps::default());
+        // Two seconds preparing, or waiting for the card: fed.
+        assert_eq!(
+            stall.see(stalled(50_000, 3_000, 2, 2_500, false, 2_500)),
+            Steps { feed_until: 51_000, began: true, ..Steps::default() }
+        );
+    }
+
+    #[test]
+    fn a_stall_longer_than_the_report_threshold_keeps_being_fed_until_the_cap() {
+        let mut stall = SubmissionStall::default();
+        // 30 s without a frame: the report path has long since said its lines, and the
+        // watchdog is still fed, so it does not end the run.
+        assert_eq!(stall.see(stalled(30_000, 30_000, 2, 30_000, false, 30_000)).feed_until, 31_000);
+        // 119.6 s: the last lease ends exactly at the 120 s cap.
+        assert_eq!(stall.see(stalled(189_600, 119_600, 2, 119_600, true, 119_600)).feed_until, 190_000);
+        // 120 s: no more feeding, said once.
+        assert_eq!(
+            stall.see(stalled(190_000, 120_000, 2, 120_000, true, 120_000)),
+            Steps { capped: true, ..Steps::default() }
+        );
+        assert_eq!(stall.see(stalled(250_000, 180_000, 2, 180_000, true, 180_000)), Steps::default());
+    }
+
+    #[test]
+    fn the_normal_path_reports_and_is_not_fed() {
+        // A lease lapses by itself, so the watchdog is not fed outside a stall.
+        assert!(!leased(0, 50_000));
+        assert!(leased(51_000, 50_999));
+        assert!(!leased(51_000, 51_000));
+        // The report is decided from the stall alone, never from the feed lease.
+        assert!(!reports(0, 19, 20));
+        assert!(reports(0, 20, 20));
+        assert!(reports(1, 60, 20));
+        assert!(!reports(2, 100, 20));
+    }
+
+    #[test]
+    fn a_trim_is_asked_once_per_stall_after_five_seconds_preparing_under_pressure() {
+        let mut stall = SubmissionStall::default();
+        assert!(!stall.see(stalled(10_000, 10_000, 1, 4_999, true, 0)).trim);
+        assert!(!stall.see(stalled(10_000, 10_000, 1, 6_000, false, 6_000)).trim);
+        assert!(!stall.see(stalled(10_000, 10_000, 2, 6_000, true, 6_000)).trim);
+        assert!(stall.see(stalled(10_000, 10_000, 1, 5_000, true, 0)).trim);
+        assert!(!stall.see(stalled(11_000, 11_000, 1, 6_000, true, 0)).trim);
+        stall.see(Seen { frame_moved: true, ..Seen::default() });
+        assert!(stall.see(stalled(20_000, 6_000, 1, 6_000, true, 0)).trim);
+    }
+
+    #[test]
+    fn each_lease_tick_stores_the_lease_and_a_frame_ends_it() {
+        let lease_word = AtomicU64::new(0);
+        let mut lease = Lease::new(7, 1_000, &lease_word);
+        let steps = lease.tick(4_000, 7, (2, 2_500), Pressure::None, 2_500);
+        assert_eq!(steps.feed_until, 5_000);
+        assert_eq!(lease_word.load(Relaxed), 5_000);
+        let moved = lease.tick(4_100, 8, (0, 0), Pressure::None, 0);
+        assert!(moved.ended);
+        assert_eq!(lease_word.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn the_card_is_busy_for_as_long_as_its_oldest_wait() {
+        let notes = [(Doing::GuardsLock, 1_000), (Doing::CardWait, 7_000), (Doing::Nothing, 0)];
+        assert_eq!(card_ms(10_000, notes.into_iter()), 3_000);
+        assert_eq!(card_ms(10_000, std::iter::empty()), 0);
     }
 }

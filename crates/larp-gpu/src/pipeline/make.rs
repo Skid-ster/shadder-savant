@@ -909,6 +909,11 @@ fn waits_for_all() -> bool {
 /// The title's watchdog heartbeat (0: not known for this build).
 static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether the title's watchdog heartbeat is known for this build.
+pub(crate) fn title_watchdog_known() -> bool {
+    HEARTBEAT.load(Ordering::Relaxed) != 0
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`).
 pub(crate) fn feed_watchdog_at(at: usize) {
     HEARTBEAT.store(at, Ordering::Relaxed);
@@ -1146,7 +1151,8 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
+                        || feeds_always()
+                        || crate::stall::feeds_title_watchdog())
                 {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned

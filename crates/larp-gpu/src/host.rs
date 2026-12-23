@@ -1093,6 +1093,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    bury_on(release_queue(), finished);
+}
+
+/// [`bury`], letting what it drops go through `queue` (the tests' queue).
+fn bury_on(queue: Option<&ReleaseQueue>, finished: u64) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1105,11 +1110,16 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop_retired(done.into_iter().map(|(_, object)| object));
+    drop_retired_on(queue, done.into_iter().map(|(_, object)| object));
 }
 
 /// Called after the submission tags for these objects have completed.
 fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
+    drop_retired_on(release_queue(), objects);
+}
+
+/// [`drop_retired`], letting what it drops go through `queue`.
+fn drop_retired_on(queue: Option<&ReleaseQueue>, objects: impl IntoIterator<Item = Retired>) {
     let mut objects = objects.into_iter().peekable();
     if objects.peek().is_none() {
         return;
@@ -1117,9 +1127,140 @@ fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
     invalidate_target_views();
     if crate::renderopt::release_held() {
         crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
-    } else {
-        objects.for_each(drop);
+        return;
     }
+    for object in objects {
+        let bytes = retired_bytes(&object);
+        let back = match queue {
+            Some(queue) => match queue.offer(object, bytes) {
+                None => continue,
+                Some(back) => back,
+            },
+            None => object,
+        };
+        RELEASED_INLINE.fetch_add(1, Ordering::Relaxed);
+        drop(back);
+    }
+}
+
+/// The bytes a retired object holds, as far as it is a resource itself (the
+/// driver's own allocation size is not readable from here). A wrapper (a
+/// pair, say) counts none: the batch bound ([`RELEASE_PENDING_BATCHES`])
+/// still keeps the line finite.
+fn retired_bytes(object: &Retired) -> u64 {
+    object
+        .0
+        .downcast_ref::<ID3D12Resource>()
+        // SAFETY: a plain query of a live resource.
+        .map(|resource| unsafe { resource.GetDesc() }.Width)
+        .unwrap_or(0)
+}
+
+/// The most bytes of host objects that wait for the release thread
+/// ([`release_queue`]) at once. One larger batch (a 128 MiB card heap) may
+/// run alone, charged in full until its destruction finishes. Past it a
+/// release is made by its caller, as before the thread existed: a release
+/// thread that falls behind (the driver's destroy can take tens of
+/// milliseconds) must not become a place where memory piles up unseen.
+const RELEASE_PENDING_MOST: u64 = 64 << 20;
+/// The most batches that wait for it, whatever their bytes.
+const RELEASE_PENDING_BATCHES: usize = 256;
+
+/// The bytes waiting for the release thread now, and the objects its
+/// callers released themselves since the start because it was behind.
+static RELEASE_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
+static RELEASED_INLINE: AtomicU64 = AtomicU64::new(0);
+
+/// Set once the run ends on a host failure ([`fail`]): a removed or hung
+/// device. The process is about to end, and a release into that device gains
+/// nothing and may not come back, so from then on what was to be released is
+/// left alone.
+static RELEASE_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_RELEASE_THREAD=1`: whether retired objects are let go on a thread
+/// of their own instead of the thread that buries them. Off by default: it
+/// changes which thread drops them.
+fn release_thread_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RELEASE_THREAD").is_some_and(|v| v == "1"))
+}
+
+type ReleaseBatch = (Box<dyn std::any::Any + Send>, u64);
+
+/// The release thread and what waits for it ([`release_queue`]).
+struct ReleaseQueue {
+    batches: std::sync::mpsc::SyncSender<ReleaseBatch>,
+    pending: &'static AtomicU64,
+    most: u64,
+    stopped: &'static AtomicBool,
+}
+
+impl ReleaseQueue {
+    /// Starts the thread. Up to `most` bytes or one larger batch wait for it,
+    /// counted in `pending`. Once `stopped` it releases nothing more.
+    fn start(
+        most: u64,
+        batches: usize,
+        pending: &'static AtomicU64,
+        stopped: &'static AtomicBool,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReleaseBatch>(batches);
+        std::thread::Builder::new()
+            .name("larp-release".into())
+            .spawn(move || {
+                while let Ok((gone, bytes)) = rx.recv() {
+                    if stopped.load(Ordering::Acquire) {
+                        std::mem::forget(gone);
+                    } else {
+                        drop(gone);
+                    }
+                    pending.fetch_sub(bytes, Ordering::Release);
+                }
+            })
+            .inspect_err(|e| tracing::warn!(error = %e, "could not start the release thread"))
+            .ok()?;
+        Some(Self { batches: tx, pending, most, stopped })
+    }
+
+    /// Takes `gone`, `bytes` of host memory, for the release thread. Hands it
+    /// back where the backlog has no room for it, in bytes or in batches: the
+    /// caller releases it. Never waits.
+    fn offer<T: Send + 'static>(&self, gone: T, bytes: u64) -> Option<T> {
+        if self.stopped.load(Ordering::Acquire) {
+            std::mem::forget(gone);
+            return None;
+        }
+        let most = self.most;
+        let room = |pending: u64| pending.checked_add(bytes).filter(|&sum| pending == 0 || sum <= most);
+        if self.pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, room).is_err() {
+            return Some(gone);
+        }
+        use std::sync::mpsc::TrySendError::{Disconnected, Full};
+        match self.batches.try_send((Box::new(gone), bytes)) {
+            Ok(()) => None,
+            Err(Full((gone, _)) | Disconnected((gone, _))) => {
+                self.pending.fetch_sub(bytes, Ordering::Release);
+                gone.downcast::<T>().ok().map(|gone| *gone)
+            }
+        }
+    }
+}
+
+/// The release thread, if `LARP_RELEASE_THREAD=1` and it could be started.
+fn release_queue() -> Option<&'static ReleaseQueue> {
+    static QUEUE: OnceLock<Option<ReleaseQueue>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            release_thread_on().then(|| {
+                ReleaseQueue::start(
+                    RELEASE_PENDING_MOST,
+                    RELEASE_PENDING_BATCHES,
+                    &RELEASE_PENDING_BYTES,
+                    &RELEASE_STOPPED,
+                )
+            })?
+        })
+        .as_ref()
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1169,6 +1310,14 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
     SUBMITTING[0].store(phase, Ordering::Relaxed);
+}
+
+/// What the submitting thread is doing now, as a phase (0 nothing, 1
+/// preparing a submission, 2 waiting for the card, 3 copying back), and for
+/// how many milliseconds (the stall's lease, `crate::stall`).
+pub(crate) fn submitting_phase() -> (u64, u64) {
+    let phase = SUBMITTING[0].load(Ordering::Acquire);
+    (phase, now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) / 1000)
 }
 
 /// What the submitting thread is doing now and for how long (the stall
@@ -1782,6 +1931,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
+            // A release into a removed device gains nothing and may not come
+            // back ([`release_queue`]).
+            RELEASE_STOPPED.store(true, Ordering::Release);
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
@@ -18597,5 +18749,120 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod release_queue_tests {
+    use super::{ReleaseQueue, Retired, RETIRED, bury_on, drop_retired_on};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    /// Serializes tests that seed the global `RETIRED` list.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn leaked<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
+    /// Says which thread dropped it.
+    struct Probe(mpsc::Sender<(std::thread::ThreadId, Option<String>)>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let thread = std::thread::current();
+            let _ = self.0.send((thread.id(), thread.name().map(str::to_owned)));
+        }
+    }
+
+    /// A started release thread and the counters it charges.
+    fn started(most: u64, batches: usize) -> (ReleaseQueue, &'static AtomicU64, &'static AtomicBool) {
+        let pending = leaked(AtomicU64::new(0));
+        let stopped = leaked(AtomicBool::new(false));
+        let queue = ReleaseQueue::start(most, batches, pending, stopped).expect("the release thread");
+        (queue, pending, stopped)
+    }
+
+    #[test]
+    fn retired_objects_drop_on_the_release_thread_after_a_submission() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (queue, _pending, _stopped) = started(1 << 20, 8);
+        let (tx, rx) = mpsc::channel();
+        RETIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((0, Retired(Box::new(Probe(tx)))));
+        // The submission this waited for (0) has finished: bury hands it on.
+        bury_on(Some(&queue), 0);
+        let (id, name) = rx.recv_timeout(WAIT).expect("the retired object was not dropped");
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(name.as_deref(), Some("larp-release"));
+    }
+
+    #[test]
+    fn without_a_queue_retired_objects_still_drop_on_the_caller() {
+        let (tx, rx) = mpsc::channel();
+        drop_retired_on(None, [Retired(Box::new(Probe(tx)))]);
+        let (id, _) = rx.recv_timeout(WAIT).expect("the retired object was not dropped");
+        assert_eq!(id, std::thread::current().id());
+    }
+
+    #[test]
+    fn the_release_queue_never_blocks_and_hands_back_what_has_no_room() {
+        let (queue, pending, _stopped) = started(100, 1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        struct Slow(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+            }
+        }
+        // The one batch the line holds, and 60 of the 100 bytes.
+        assert!(queue.offer(Slow(started_tx, gate_rx), 60).is_none());
+        started_rx.recv_timeout(WAIT).expect("the release thread did not start");
+        assert_eq!(pending.load(Ordering::Acquire), 60);
+        // No room in bytes: handed back to the caller, not waited for.
+        let (tx, rx) = mpsc::channel();
+        let back = queue.offer(Probe(tx), 60).expect("past the byte bound");
+        assert_eq!(pending.load(Ordering::Acquire), 60);
+        drop(back);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().0, std::thread::current().id());
+        // Room in bytes: the one place in the line is taken.
+        let (tx, _rx) = mpsc::channel();
+        assert!(queue.offer(Probe(tx), 40).is_none());
+        assert_eq!(pending.load(Ordering::Acquire), 100);
+        // No place in the line, whatever its bytes: handed back, not counted.
+        let (tx, rx) = mpsc::channel();
+        let back = queue.offer(Probe(tx), 0).expect("past the batch bound");
+        assert_eq!(pending.load(Ordering::Acquire), 100);
+        drop(back);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap().0, std::thread::current().id());
+        // The thread catches up: the room comes back.
+        gate_tx.send(()).expect("the release thread is gone");
+        let deadline = std::time::Instant::now() + WAIT;
+        while pending.load(Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < deadline, "the backlog's count never came back");
+            std::thread::yield_now();
+        }
+        let (tx, rx) = mpsc::channel();
+        assert!(queue.offer(Probe(tx), 100).is_none());
+        let (id, name) = rx.recv_timeout(WAIT).expect("the last object was not dropped");
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(name.as_deref(), Some("larp-release"));
+    }
+
+    #[test]
+    fn a_stopped_release_queue_keeps_what_it_is_offered() {
+        let (queue, pending, stopped) = started(100, 4);
+        stopped.store(true, Ordering::Release);
+        let object = std::sync::Arc::new(());
+        assert!(queue.offer(object.clone(), 10).is_none());
+        // Forgotten, not dropped: the process is ending on a removed device.
+        assert_eq!(std::sync::Arc::strong_count(&object), 2);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
     }
 }

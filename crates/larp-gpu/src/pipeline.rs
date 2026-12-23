@@ -1228,6 +1228,11 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+/// Whether the title's watchdog heartbeat is known for this build.
+pub(crate) fn title_watchdog_known() -> bool {
+    make::title_watchdog_known()
+}
+
 // Set once, before title code starts, only for builds with a verified loading
 // barrier. An unknown build or a failed hook retains the original menu hold.
 static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
