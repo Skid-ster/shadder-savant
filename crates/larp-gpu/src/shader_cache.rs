@@ -17,6 +17,13 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
+//!
+//! With `LARP_SHADER_CACHE_TRACE=1` an entry also records the dependency
+//! trace it was made under ([`dependencies`], [`dep_trace`]): the translator
+//! sources and settings as named units, so a hit can prove that none of them
+//! changed. Such entries are written in a payload format of their own
+//! ([`MAGIC_TRACED`]); entries without a trace ([`MAGIC`]) still read back,
+//! and an entry whose trace no longer matches is translated again.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -27,6 +34,9 @@ use larp_pipeline::{Cache, CacheKey, Converter, PackCache};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
+
+mod dep_trace;
+use dep_trace::Trace;
 
 static CACHE: OnceLock<Store> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +75,21 @@ fn pack_enabled() -> bool {
 /// Whether `value` asks for the packed store: only `1` does, so an unset,
 /// empty or misspelled value keeps the directory cache.
 fn pack_from_env(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The switch that has each entry record the dependency trace it was made
+/// under: `LARP_SHADER_CACHE_TRACE=1`. Off unless asked, as it changes the
+/// payload format ([`MAGIC_TRACED`]): entries written without it read back as
+/// before, and entries written with it still read when it is off.
+const TRACE_SWITCH: &str = "LARP_SHADER_CACHE_TRACE";
+
+fn trace_enabled() -> bool {
+    trace_from_env(std::env::var_os(TRACE_SWITCH).as_deref())
+}
+
+/// Whether `value` asks for the trace: only `1` does, as [`pack_from_env`].
+fn trace_from_env(value: Option<&OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
@@ -322,8 +347,15 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
     }
 }
 
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+/// The translator's inputs, computed once: the key [`build`] and the same
+/// inputs as named units [`dependencies`], so both read the sources once.
+struct Build {
+    key: [u8; 32],
+    deps: Trace,
+}
+
+fn build_artifacts() -> &'static Build {
+    static BUILD: OnceLock<Build> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
@@ -333,42 +365,100 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash_source_normalized(&mut hash, source);
+        let mut deps = Trace::new();
+        for (i, source) in larp_shader::sources().iter().copied().enumerate() {
+            feed_source(&mut hash, &mut deps, &format!("sources[{i}]"), source);
+        }
+        for (name, source) in [
+            ("shader_cache.rs", include_str!("shader_cache.rs")),
+            ("shader_cache/dep_trace.rs", include_str!("shader_cache/dep_trace.rs")),
+        ] {
+            feed_source(&mut hash, &mut deps, name, source);
         }
         hash.update(&limit.to_le_bytes());
+        deps.add("translator-setting", "loop_limit", &limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
         // host's own regions, `descriptor/host.rs`): a translation cached
         // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        let (heap, title) = (
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::view_title_limit(),
+        );
+        hash.update(&heap.to_le_bytes());
+        hash.update(&title.to_le_bytes());
+        deps.add("translator-setting", "view_heap_limit", &heap.to_le_bytes());
+        deps.add("translator-setting", "view_title_limit", &title.to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then) plus its reported max wave size for wave-bound folds:
         // known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        let max_wave = larp_shader::emit::host_max_wave();
+        let float_bits = larp_shader::emit::host_float_bits();
+        hash.update(&[u8::from(wave32)]);
+        hash.update(&max_wave.to_le_bytes());
+        hash.update(&float_bits.to_le_bytes());
+        deps.add("translator-setting", "wave32", &[u8::from(wave32)]);
+        deps.add("translator-setting", "max_wave", &max_wave.to_le_bytes());
+        deps.add("translator-setting", "float_bits", &float_bits.to_le_bytes());
         hash_amd_settings(&mut hash);
+        let amd = larp_shader::emit::host_is_amd();
+        deps.add("translator-host", "amd", &[u8::from(amd)]);
+        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+            deps.add("translator-host", "kills_go_on_key", value.as_bytes());
+        }
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        let nvidia = larp_shader::emit::host_nvidia();
+        hash.update(&[u8::from(nvidia)]);
+        deps.add("translator-host", "nvidia", &[u8::from(nvidia)]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
+            let value = std::env::var_os(name);
+            if let Some(value) = value.as_deref() {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);
+            let mut unit = vec![u8::from(value.is_some())];
+            if let Some(value) = value.as_deref() {
+                unit.extend(value.as_encoded_bytes());
+            }
+            deps.add("translator-switch", name, &unit);
         }
         // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        let opt = larp_shader::emit::shader_opt();
+        hash.update(&opt.to_le_bytes());
+        deps.add("translator-setting", "shader_opt", &opt.to_le_bytes());
+        Build {
+            key: *hash.finalize().as_bytes(),
+            deps,
+        }
     })
+}
+
+/// Mixes one translator source into the key and records it as a unit: the
+/// key keeps [`hash_source_normalized`]'s answer, the unit is the same
+/// digest, so a changed source changes both by the same amount.
+fn feed_source(hash: &mut blake3::Hasher, deps: &mut Trace, name: &str, source: &str) {
+    hash_source_normalized(hash, source);
+    let mut unit = blake3::Hasher::new();
+    hash_source_normalized(&mut unit, source);
+    deps.add_hashed("translator-source", name, *unit.finalize().as_bytes());
+}
+
+fn build() -> &'static [u8; 32] {
+    &build_artifacts().key
+}
+
+/// The translator's inputs as named units: what a cached entry's trace is
+/// checked against.
+fn dependencies() -> &'static Trace {
+    &build_artifacts().deps
 }
 
 /// The translation of a console shader container, from the cache when
@@ -421,6 +511,7 @@ fn translation(
             &postfx_key(rules, strips),
             container,
             translate,
+            dependencies(),
         ),
         None => translate(container),
     };
@@ -584,6 +675,9 @@ struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
+    /// The dependency trace to record with the entry, when asked
+    /// ([`TRACE_SWITCH`]).
+    trace: Option<Trace>,
     ran: AtomicBool,
 }
 
@@ -599,7 +693,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        Ok(encode(&shader, self.trace.as_ref()))
     }
 }
 
@@ -622,12 +716,14 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    deps: &Trace,
 ) -> Result<HostShader, String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,
+        trace: trace_enabled().then(|| deps.clone()),
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
@@ -635,7 +731,28 @@ fn cached(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?
             .and_then(|b| decode(&b));
-        if let Some(shader) = read {
+        // An entry without a trace (the older payload format) is trusted as
+        // before: its key already holds the translator's inputs. One with a
+        // trace is served only when it still proves the same dependencies.
+        let served = match read {
+            Some(entry) => match &entry.trace {
+                None => Some(entry.shader),
+                Some(trace) if trace.matches(deps) => Some(entry.shader),
+                Some(trace) => {
+                    tracing::debug!(
+                        entry = id,
+                        changed = trace.differences(deps).len(),
+                        "shader cache: translation dependencies changed, translated again"
+                    );
+                    None
+                }
+            },
+            None => {
+                tracing::debug!(entry = id, "shader cache: entry unreadable, translated again");
+                None
+            }
+        };
+        if let Some(shader) = served {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
@@ -645,14 +762,17 @@ fn cached(
             tracing::trace!(entry = id, "shader cache: {what}");
             return Ok(shader);
         }
-        tracing::debug!(entry = id, "shader cache: entry unreadable, translated again");
         store.forget(&converter, &input);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
 }
 
+/// The payload without a dependency trace.
 const MAGIC: &[u8; 4] = b"VSH1";
+/// The payload with one ([`dep_trace`]): a length-prefixed trace after the
+/// magic, then the fields of [`MAGIC`].
+const MAGIC_TRACED: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -688,10 +808,19 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+/// Little-endian words and length-prefixed lists. `trace` is recorded after
+/// the magic when given, in the [`MAGIC_TRACED`] format.
+fn encode(s: &HostShader, trace: Option<&Trace>) -> Vec<u8> {
+    let mut out = match trace {
+        Some(_) => MAGIC_TRACED.to_vec(),
+        None => MAGIC.to_vec(),
+    };
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+    if let Some(trace) = trace {
+        let bytes = trace.encode();
+        word(&mut out, bytes.len() as u32);
+        out.extend(bytes);
+    }
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
     word(&mut out, s.dxil.len() as u32);
@@ -766,7 +895,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+/// An entry read back: its translation and, for the newer payload format, the
+/// dependency trace it was made under.
+struct Entry {
+    shader: HostShader,
+    trace: Option<Trace>,
+}
+
+fn decode(bytes: &[u8]) -> Option<Entry> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -783,9 +919,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let magic = r.take(4)?;
+    let trace = if magic == MAGIC.as_slice() {
+        None
+    } else if magic == MAGIC_TRACED.as_slice() {
+        let n = r.word()? as usize;
+        Some(Trace::decode(r.take(n)?)?)
+    } else {
         return None;
-    }
+    };
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -848,21 +990,24 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
+    r.0.is_empty().then_some(Entry {
+        shader: HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            half_accesses,
+            lds_meetings,
+            constant_reads,
+            slot_views,
+        },
+        trace,
     })
 }
 
@@ -1100,6 +1245,194 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    /// A smallest valid host shader for the payload tests.
+    fn sample_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![0x44, 0x58, 0x49, 0x4c],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// A trace of two units.
+    fn sample_trace() -> Trace {
+        let mut trace = Trace::new();
+        trace.add("source", "a.rs", b"one");
+        trace.add("setting", "loop_limit", &7u32.to_le_bytes());
+        trace
+    }
+
+    /// The key input `cached` makes for these parts.
+    fn keyed_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
+        [
+            &build[..],
+            &[u8::from(wave32)],
+            &[u8::from(diagnostics)],
+            &rules[..],
+            container,
+        ]
+        .concat()
+    }
+
+    /// A converter that only stands for the key of `id`, never runs.
+    fn key_only(id: &'static str) -> Translate<impl Fn(&[u8]) -> Result<HostShader, String>> {
+        Translate {
+            id,
+            translate: |_: &[u8]| -> Result<HostShader, String> { unreachable!("only the key is asked") },
+            trace: None,
+            ran: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn a_trace_round_trips_and_proves_its_dependencies() {
+        let trace = sample_trace();
+        let read = Trace::decode(&trace.encode()).expect("a trace reads back");
+        assert!(read.matches(&trace));
+        assert_eq!(read.len(), 2, "one unit per dependency, not per byte");
+        // A changed value is a difference.
+        let mut changed = sample_trace();
+        changed.add("source", "a.rs", b"two");
+        assert!(!trace.matches(&changed));
+        assert_eq!(trace.differences(&changed).len(), 1);
+        // A unit the entry did not record (added since) is a difference too.
+        let mut added = sample_trace();
+        added.add("source", "b.rs", b"new");
+        assert!(!trace.matches(&added));
+        // So is one it recorded that is gone.
+        assert!(!added.matches(&trace));
+    }
+
+    #[test]
+    fn an_unknown_or_truncated_trace_is_ignored() {
+        let trace = sample_trace();
+        let mut bytes = trace.encode();
+        bytes[0] = bytes[0].wrapping_add(1);
+        assert!(Trace::decode(&bytes).is_none(), "an unknown format is ignored");
+        let mut short = trace.encode();
+        short.pop();
+        assert!(Trace::decode(&short).is_none(), "a truncated trace is ignored");
+    }
+
+    #[test]
+    fn the_trace_switch_is_off_unless_asked() {
+        assert!(!trace_from_env(None));
+        for off in ["", "0", "off", "false", "yes"] {
+            assert!(!trace_from_env(Some(OsStr::new(off))), "{off:?} must stay off");
+        }
+        assert!(trace_from_env(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn a_traced_entry_whose_dependencies_match_is_served() {
+        let scratch = Scratch::new("traced-hit");
+        let store = Store::open(&scratch.0, false).unwrap();
+        let deps = sample_trace();
+        let shader = sample_shader();
+        let (container, rules, build) = (&b"program"[..], [3u8; 32], [7u8; 32]);
+        write_legacy(
+            &scratch.0,
+            &key_only("shader.dxil"),
+            &keyed_input(&build, false, false, &rules, container),
+            &encode(&shader, Some(&deps)),
+        );
+
+        let runs = AtomicUsize::new(0);
+        let out = cached(
+            &store,
+            "shader.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            container,
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(shader.clone())
+            },
+            &deps,
+        )
+        .unwrap();
+        assert_eq!(out, shader);
+        assert_eq!(runs.load(Ordering::Relaxed), 0, "a matching trace is a hit");
+    }
+
+    #[test]
+    fn a_traced_entry_whose_dependencies_changed_is_translated_again() {
+        let scratch = Scratch::new("traced-miss");
+        let store = Store::open(&scratch.0, false).unwrap();
+        let written = sample_trace();
+        let mut now = sample_trace();
+        now.add("source", "a.rs", b"edited");
+        let shader = sample_shader();
+        let (container, rules, build) = (&b"program"[..], [3u8; 32], [7u8; 32]);
+        write_legacy(
+            &scratch.0,
+            &key_only("shader.dxil"),
+            &keyed_input(&build, false, false, &rules, container),
+            &encode(&shader, Some(&written)),
+        );
+
+        let runs = AtomicUsize::new(0);
+        cached(&store, "shader.dxil", &build, false, false, &rules, container, |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader.clone())
+        }, &now)
+        .unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "a changed dependency is a miss");
+        // The entry written again serves the next ask.
+        cached(&store, "shader.dxil", &build, false, false, &rules, container, |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader.clone())
+        }, &now)
+        .unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "the rewritten entry is a hit");
+    }
+
+    #[test]
+    fn a_legacy_entry_without_a_trace_is_still_served() {
+        let scratch = Scratch::new("legacy-hit");
+        let store = Store::open(&scratch.0, false).unwrap();
+        let shader = sample_shader();
+        let (container, rules, build) = (&b"program"[..], [3u8; 32], [7u8; 32]);
+        write_legacy(
+            &scratch.0,
+            &key_only("shader.dxil"),
+            &keyed_input(&build, false, false, &rules, container),
+            &encode(&shader, None),
+        );
+
+        let runs = AtomicUsize::new(0);
+        let out = cached(
+            &store,
+            "shader.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            container,
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(shader.clone())
+            },
+            &sample_trace(),
+        )
+        .unwrap();
+        assert_eq!(out, shader);
+        assert_eq!(runs.load(Ordering::Relaxed), 0, "an entry of the older payload format still serves");
     }
 
     #[test]
