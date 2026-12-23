@@ -914,6 +914,164 @@ fn barrier_merge_enabled() -> bool {
     *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
 }
 
+/// The `LARP_BARRIER_FOLD=0` kill-switch setting for a raw env value: only
+/// `0` (after trimming) disables folding, anything else -- including an
+/// unset variable -- leaves it on, so an A/B run differs only by that one
+/// variable.
+fn barrier_fold_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Whether the adjacent-barrier folding in [`fold_globals`] runs (default
+/// on; `LARP_BARRIER_FOLD=0` turns it off for A/B runs).
+fn barrier_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| barrier_fold_setting(std::env::var("LARP_BARRIER_FOLD").ok().as_deref()))
+}
+
+/// Whether a barrier has a wildcard side: `SYNC_ALL` in either sync slot, or
+/// `ACCESS_COMMON` / `ACCESS_NO_ACCESS` in either access slot. A same-state
+/// barrier with a wildcard side is still a real fence (`FULL` is `ALL` /
+/// `COMMON` on both sides), so such a pair is never cancelled.
+fn wildcard(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_ALL != 0)
+        || g.access.iter().any(|&a| a == ACCESS_COMMON || a == ACCESS_NO_ACCESS)
+}
+
+/// Whether access mask `have` covers access mask `want` on the *wait* side of
+/// a fold. `COMMON` as a wait means every write, so it is covered only by
+/// `COMMON`; `COMMON` covers every specific access but never `NO_ACCESS`;
+/// `NO_ACCESS` is covered only by itself.
+fn access_covers_wait(have: u32, want: u32) -> bool {
+    if want == ACCESS_COMMON || want == ACCESS_NO_ACCESS {
+        have == want
+    } else if have == ACCESS_COMMON {
+        true
+    } else if have == ACCESS_NO_ACCESS {
+        false
+    } else {
+        have & want == want
+    }
+}
+
+/// Whether access mask `have` covers access mask `want` on the *ready* side of
+/// a fold. `COMMON` as a ready access means any access may follow, so only
+/// `COMMON` covers it; `NO_ACCESS` asks for nothing, so anything covers it;
+/// `COMMON` covers every specific access.
+fn access_covers_ready(have: u32, want: u32) -> bool {
+    if have == ACCESS_COMMON || want == ACCESS_NO_ACCESS {
+        true
+    } else if want == ACCESS_COMMON || have == ACCESS_NO_ACCESS {
+        false
+    } else {
+        have & want == want
+    }
+}
+
+/// The two adjacent global barriers `a` then `b` as one settled barrier, or
+/// `None` when they do not fold. Nothing executes between two adjacent
+/// barriers of one call, so both of `a`'s waits and both of `b`'s signals can
+/// stand at one point:
+/// - `b`'s wait is covered by `a`'s (`b.before` in `a.before`), so keeping
+///   `a.before` waits for everything `b` did;
+/// - `a`'s signal is covered by `b`'s (`a.after` in `b.after`), so keeping
+///   `b.after` makes available everything `a` did.
+/// The result keeps `a`'s before and `b`'s after, so the final state and
+/// access set are exactly `b`'s. (This is the rewrite of
+/// `barrier_scope.cpp:207-214`, `previous.after = request.after`.)
+fn fold_chain(a: Global, b: Global) -> Option<Global> {
+    if !(sync_covers(a.sync[0], b.sync[0])
+        && sync_covers(b.sync[1], a.sync[1])
+        && access_covers_wait(a.access[0], b.access[0])
+        && access_covers_ready(b.access[1], a.access[1]))
+    {
+        return None;
+    }
+    Some(Global { sync: [a.sync[0], b.sync[1]], access: [a.access[0], b.access[1]] })
+}
+
+/// Whether the adjacent barriers `a` then `b` are an exact round trip: `b` is
+/// `a` reversed on both sync and access, and neither has a wildcard side.
+/// Their net is a same-state barrier, which the barrier model treats as a
+/// no-op (`barrier_scope.cpp:176-180` `SameState`, `:192-205`
+/// `RoundTripCancelled`), so both may be dropped. A wildcard round trip is
+/// not cancelled: [`fold_chain`] settles it into the fence it still is.
+fn round_trip(a: Global, b: Global) -> bool {
+    a != b
+        && a.sync == [b.sync[1], b.sync[0]]
+        && a.access == [b.access[1], b.access[0]]
+        && !wildcard(a)
+        && !wildcard(b)
+}
+
+/// What folding one adjacent pair does.
+enum Folded {
+    /// The pair is one barrier.
+    One(Global),
+    /// The pair cancels to nothing.
+    Nothing,
+}
+
+/// Folds the adjacent pair `a` then `b`, or `None` when they stay two. Split
+/// halves keep their pairing, and a barrier ordering execute-indirect after
+/// it keeps its place (it is what the clamp's read is ordered by), so neither
+/// takes part; an identical pair keeps the first.
+fn fold_pair(a: Global, b: Global) -> Option<Folded> {
+    if has_split(a) || has_split(b) || a.orders_indirect() || b.orders_indirect() {
+        return None;
+    }
+    if a == b {
+        return Some(Folded::One(a));
+    }
+    if round_trip(a, b) {
+        return Some(Folded::Nothing);
+    }
+    fold_chain(a, b).map(Folded::One)
+}
+
+/// Folds adjacent `Global` barriers of one call in place (see
+/// [`fold_globals_with`]).
+fn fold_globals(kept: &mut Vec<Global>) {
+    fold_globals_with(kept, barrier_fold_enabled());
+}
+
+/// [`fold_globals`] with folding switched by `fold_enabled` (the
+/// `LARP_BARRIER_FOLD` kill-switch). Each entry is folded into the settled
+/// barrier of the run before it when [`fold_pair`] allows, so a fold is
+/// emitted at the first slot of its run with the state the run settled on
+/// (the "settled emit" of `barrier_scope.cpp:313-326`), and a cancelled
+/// round trip emits nothing.
+fn fold_globals_with(kept: &mut Vec<Global>, fold_enabled: bool) {
+    if !fold_enabled || kept.len() < 2 {
+        return;
+    }
+    let mut out: Vec<Global> = Vec::with_capacity(kept.len());
+    for g in kept.drain(..) {
+        let mut current = g;
+        loop {
+            let Some(&prev) = out.last() else {
+                out.push(current);
+                break;
+            };
+            match fold_pair(prev, current) {
+                Some(Folded::One(one)) => {
+                    out.pop();
+                    current = one;
+                }
+                Some(Folded::Nothing) => {
+                    out.pop();
+                    break;
+                }
+                None => {
+                    out.push(current);
+                    break;
+                }
+            }
+        }
+    }
+    *kept = out;
+}
+
 /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
 /// in place within a single call (see [`dedup_globals_with`]), collapses the
 /// slice to `[FULL]` when `FULL` is already present.
@@ -1529,6 +1687,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
+        fold_globals(&mut read.kept);
         read.host_access();
         dedup_globals(&mut read.kept);
         #[cfg(feature = "diagnostics")]
@@ -2393,6 +2552,108 @@ mod tests {
     fn sync_all_is_never_combined_with_other_scopes() {
         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn fold_cancels_an_exact_round_trip() {
+        // A -> B then B -> A on both sync and access: the net is a same-state
+        // barrier, which the model treats as a no-op, so both entries go
+        // (barrier_scope.cpp:192-205 RoundTripCancelled).
+        let there = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST],
+        };
+        let back = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+        };
+        let mut kept = vec![there, back];
+        fold_globals_with(&mut kept, true);
+        assert_eq!(kept, Vec::new());
+
+        // Off: untouched.
+        let mut off = vec![there, back];
+        fold_globals_with(&mut off, false);
+        assert_eq!(off, vec![there, back]);
+    }
+
+    #[test]
+    fn fold_does_not_cancel_a_round_trip_with_a_wildcard_side() {
+        // The same round trip with a wildcard access side is not cancelled: a
+        // same-state barrier that names a wildcard is still a fence. Here the
+        // syncs also do not chain, so both entries stay.
+        let there = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_DEST] };
+        let back = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+        let mut kept = vec![there, back];
+        fold_globals_with(&mut kept, true);
+        assert_eq!(kept, vec![there, back]);
+    }
+
+    #[test]
+    fn fold_settles_a_chain_at_the_first_slot_with_the_final_state() {
+        // a: DRAW -> VERTEX_SHADING, b: VERTEX_SHADING -> ALL_SHADING. b's wait
+        // is covered by a's and a's signal by b's, so the pair is one barrier
+        // that waits as a did and makes available as b did: the final state and
+        // access set are b's.
+        let a = Global { sync: [SYNC_DRAW, SYNC_VERTEX_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
+        let b = Global {
+            sync: [SYNC_VERTEX_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE | ACCESS_SHADER_RESOURCE],
+        };
+        let mut kept = vec![a, b];
+        fold_globals_with(&mut kept, true);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].sync, [SYNC_DRAW, SYNC_ALL_SHADING]);
+        assert_eq!(kept[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE | ACCESS_SHADER_RESOURCE]);
+        assert_eq!(kept[0].sync[1], b.sync[1], "final sync is b's");
+        assert_eq!(kept[0].access[1], b.access[1], "final access is b's");
+    }
+
+    #[test]
+    fn fold_leaves_a_pair_whose_wait_is_not_covered() {
+        // b waits for PIXEL_SHADING, which a (VERTEX_SHADING before) does not
+        // wait for: folding would drop that wait.
+        let a = Global { sync: [SYNC_VERTEX_SHADING, SYNC_VERTEX_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_PIXEL_SHADING, SYNC_COPY], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST] };
+        let mut kept = vec![a, b];
+        fold_globals_with(&mut kept, true);
+        assert_eq!(kept, vec![a, b]);
+    }
+
+    #[test]
+    fn fold_never_touches_split_or_indirect_ordering_barriers() {
+        let split = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let reverse = Global { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] };
+        let mut splits = vec![split, reverse];
+        fold_globals_with(&mut splits, true);
+        assert_eq!(splits, vec![split, reverse]);
+
+        // An entry ordering execute-indirect after it must keep its place.
+        let indirect = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] };
+        let around = Global { sync: [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING], access: [ACCESS_INDIRECT_ARGUMENT, ACCESS_UNORDERED_ACCESS] };
+        let mut ordering = vec![indirect, around];
+        fold_globals_with(&mut ordering, true);
+        assert_eq!(ordering, vec![indirect, around]);
+    }
+
+    #[test]
+    fn fold_does_not_let_a_specific_wait_cover_common() {
+        // b's wait names ACCESS_COMMON (every write); a's specific access does
+        // not wait for all of them, so the pair must not fold (else b's wait is
+        // lost).
+        let a = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] };
+        let b = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS] };
+        let mut kept = vec![a, b];
+        fold_globals_with(&mut kept, true);
+        assert_eq!(kept, vec![a, b]);
+    }
+
+    #[test]
+    fn fold_collapses_adjacent_duplicates_and_repeats() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut kept = vec![a, a, a];
+        fold_globals_with(&mut kept, true);
+        assert_eq!(kept, vec![a]);
     }
 }
 
