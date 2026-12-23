@@ -414,6 +414,92 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// A held submission ([`Held::Run`]) taken off a queue's line, with those
+/// behind it that go to the card in the same one. Ported from LarpCity
+/// (GPL-3.0-or-later): it joins held submissions, where this tree only
+/// counted how often they could have been joined.
+struct Batch<T> {
+    lists: Vec<T>,
+    /// The order they run in, by their place in `lists`.
+    order: Vec<usize>,
+    /// [`Held::Run`]'s fence values.
+    after: [u64; 2],
+}
+
+impl<T> Batch<T> {
+    /// Adds the submission behind this one: its lists run after these, and
+    /// the whole goes behind what either goes behind.
+    fn absorb(&mut self, behind: Batch<T>) {
+        let base = self.lists.len();
+        self.lists.extend(behind.lists);
+        self.order.extend(behind.order.into_iter().map(|i| base + i));
+        for (a, b) in self.after.iter_mut().zip(behind.after) {
+            *a = (*a).max(b);
+        }
+    }
+}
+
+/// `LARP_JOIN_HELD`: whether held submissions that may go to the card in one
+/// submission ([`may_join`]) are joined. Off unless asked: the join changes
+/// how the title's submissions are laid on the card.
+fn join_held() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_JOIN_HELD").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// How many waits for memory values, all met, lie at the front of `held`
+/// ahead of a submission that may join the one before them: none if
+/// anything else (a signal, a fence wait) comes first, if `joins` refuses
+/// the submission's lists, or if a wait is not met. `met` is asked only for
+/// a submission `joins` takes.
+fn waits_before_joining(
+    held: &VecDeque<Held>,
+    joins: impl FnOnce(&[crate::list::Detached]) -> bool,
+    mut met: impl FnMut(&crate::list::ValueWait) -> bool,
+) -> Option<usize> {
+    let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+    let Some(Held::Run(lists, ..)) = held.get(waits) else {
+        return None;
+    };
+    let ready = joins(lists)
+        && held.iter().take(waits).all(|h| matches!(h, Held::Value(wait) if met(wait)));
+    ready.then_some(waits)
+}
+
+/// Whether the host lists `behind` may go to the card in one submission with
+/// those `ahead` of them, where each would have had its own.
+///
+/// A submission is prepared on the CPU before any of it runs: what its
+/// steps read of title memory is checked against the flights in the air
+/// (`crate::host`'s `late_blocked`), not against its own lists. Sent apart,
+/// the part behind waits for the part ahead to land where it reads what that
+/// part's shaders write; sent together it would read the bytes from before.
+/// The two also share an `ExecuteCommandLists` call then, whose end orders
+/// the one behind the other. So they join only where one side records no
+/// work at all, as a part between two waits of the title's often does.
+fn may_join(ahead: &[crate::list::Detached], behind: &[crate::list::Detached]) -> bool {
+    let idle = |lists: &[crate::list::Detached]| lists.iter().all(|l| l.host().untouched());
+    idle(behind) || idle(ahead)
+}
+
+/// Takes the submissions that may join `batch` off the front of `held`, with
+/// the met waits before each. A wait counts as met only when memory holds
+/// its value now: one met by a flight in the air ([`value_met`]) would put
+/// the lists ahead of it behind that flight too, and asking may wait for the
+/// card.
+fn join_ready(held: &mut VecDeque<Held>, batch: &mut Batch<crate::list::Detached>) {
+    while let Some(waits) =
+        waits_before_joining(held, |behind| may_join(&batch.lists, behind), |wait| wait.met())
+    {
+        held.drain(..waits);
+        if let Some(Held::Run(lists, order, after)) = held.pop_front() {
+            batch.absorb(Batch { lists, order, after });
+        }
+    }
+}
+
 /// Runs what waiting queues hold as far as their fences have been reached
 /// (`all`: all of it), each queue's in the order it was given. Called
 /// where a fence may have moved: after a signal and after a submission (a
@@ -577,7 +663,16 @@ fn drain_held(all: bool) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let mut batch = Batch { lists, order, after };
+                            if join_held() {
+                                join_ready(&mut held, &mut batch);
+                            }
+                            host.execute_late(
+                                batch.lists,
+                                batch.order,
+                                crate::queues::for_kind(kind),
+                                batch.after,
+                            );
                         } else {
                             let _ = after;
                             let ran = {
@@ -1376,5 +1471,59 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue drops held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn a_joined_submission_runs_behind_the_first_and_behind_both_after_values() {
+        // Two lists run 1, 0; then three of which the first runs twice.
+        let mut batch = Batch { lists: vec!['a', 'b'], order: vec![1, 0], after: [7, 2] };
+        batch.absorb(Batch { lists: vec!['c', 'd', 'e'], order: vec![0, 2, 1, 0], after: [3, 9] });
+        assert_eq!(batch.lists, ['a', 'b', 'c', 'd', 'e']);
+        assert_eq!(batch.order, [1, 0, 2, 4, 3, 2]);
+        assert_eq!(batch.after, [7, 9]);
+        let ran: String = batch.order.iter().map(|&i| batch.lists[i]).collect();
+        assert_eq!(ran, "bacedc");
+        // Places are counted from the lists, also where not all of them run.
+        batch.absorb(Batch { lists: vec!['f'], order: vec![0], after: [0, 0] });
+        assert_eq!(batch.order.last(), Some(&5));
+        assert_eq!(batch.after, [7, 9]);
+    }
+
+    /// A submission of no lists (none needs a host device).
+    fn run(order: Vec<usize>, after: [u64; 2]) -> Held {
+        Held::Run(Vec::new(), order, after)
+    }
+
+    #[test]
+    fn ready_submissions_join_into_one_behind_both_after_values() {
+        let mut held = VecDeque::from([run(vec![], [0, 8]), run(vec![], [5, 0])]);
+        let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
+        join_ready(&mut held, &mut batch);
+        assert_eq!(batch.after, [5, 8], "behind what each of the two goes behind");
+        assert!(held.is_empty(), "both submissions were taken off the line");
+    }
+
+    #[test]
+    fn nothing_joins_past_a_signal_or_a_fence_wait() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fence: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        let between: [fn(This) -> Held; 2] = [
+            |fence| Held::Signal(crate::fence::FenceRef::retain(fence), 1),
+            |fence| Held::Wait(crate::fence::FenceRef::retain(fence), 1),
+        ];
+        for make in between {
+            let mut held = VecDeque::from([make(fence), run(vec![], [0, 8])]);
+            let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
+            join_ready(&mut held, &mut batch);
+            assert_eq!((held.len(), batch.after), (2, [3, 4]), "the line is left as it was");
+        }
+        // SAFETY: a live object of ours; slot 2 of its table is Release.
+        let release: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        assert_eq!(release(fence), 0);
     }
 }
