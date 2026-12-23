@@ -404,6 +404,22 @@ fn disperse<T>(
 }
 
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    recycle_lists(lists, ran, crate::perf_flags::opt_list_reuse())
+}
+
+/// [`recycle`] with the batching asked for or not (`LARP_OPT_LIST_REUSE`):
+/// batched, [`recycle_batched`]; not, [`recycle_unbatched`].
+fn recycle_lists(lists: Vec<Detached>, ran: &[usize], reuse: bool) {
+    if reuse {
+        recycle_batched(lists, ran);
+    } else {
+        recycle_unbatched(lists, ran);
+    }
+}
+
+/// [`recycle`] batched: the states and the lists are gathered in
+/// [`RECYCLE_SCRATCH`] and given back under one lock each.
+fn recycle_batched(lists: Vec<Detached>, ran: &[usize]) {
     let (mut states, mut to_idle) =
         RECYCLE_SCRATCH.try_with(|scratch| scratch.take()).unwrap_or_default();
     states.clear();
@@ -465,6 +481,52 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     crate::host::Reuse::reuse(&mut to_idle);
     if states.capacity() > 0 || to_idle.capacity() > 0 {
         let _ = RECYCLE_SCRATCH.try_with(|scratch| scratch.set((states, to_idle)));
+    }
+}
+
+/// [`recycle`] unbatched (`LARP_OPT_LIST_REUSE=0`): each state and each host
+/// list is given back as it comes, under a lock of its own. The pools' limits
+/// are the same ([`disperse`], [`IDLE_MOST`], [`SPARE_STATES_MOST`]).
+fn recycle_unbatched(lists: Vec<Detached>, ran: &[usize]) {
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        // The descriptor slots and the upload memory its commands named
+        // (the state cleared as dropping it did, and kept for another).
+        if let Some(mut state) = _state {
+            state.clear();
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < SPARE_STATES_MOST {
+                spare.push(state);
+            }
+        }
+        drop(_uploads);
+        if !ran.contains(&i) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+            continue;
+        }
+        if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            continue;
+        }
+        // As the title's reset does: what the list kept for its commands
+        // goes; and its allocators' leases.
+        host.release();
+        let bytes = host.scratch_kept();
+        let pool = usize::from(host.compute);
+        let over = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let over = disperse(&mut idle, [(host, bytes, pool)], IDLE_MOST);
+            if idle.0[0].len() + idle.0[1].len() >= IDLE_MOST.0 {
+                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+            }
+            over
+        };
+        #[cfg(feature = "diagnostics")]
+        for _ in &over {
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        }
+        drop(over);
     }
 }
 
@@ -3095,12 +3157,26 @@ mod recycle_tests {
             to_idle.reserve(8);
             scratch.set((states, to_idle));
         });
-        super::recycle(Vec::new(), &[]);
+        super::recycle_lists(Vec::new(), &[], true);
         RECYCLE_SCRATCH.with(|scratch| {
             let (states, to_idle) = scratch.take();
             assert!(states.capacity() >= 8);
             assert!(to_idle.capacity() >= 8);
             scratch.set((states, to_idle));
+        });
+    }
+
+    #[test]
+    fn reuse_off_leaves_the_scratch_alone() {
+        // A state put in the scratch by an earlier batch: the unbatched
+        // path must not take the scratch (a take clears it), so it is still
+        // there after.
+        RECYCLE_SCRATCH.with(|scratch| scratch.set((vec![Default::default()], Vec::new())));
+        super::recycle_lists(Vec::new(), &[], false);
+        RECYCLE_SCRATCH.with(|scratch| {
+            let (states, to_idle) = scratch.take();
+            assert_eq!(states.len(), 1, "the unbatched path took the scratch");
+            assert!(to_idle.is_empty());
         });
     }
 }

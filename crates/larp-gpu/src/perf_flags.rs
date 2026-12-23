@@ -71,6 +71,16 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// Batched command-list recycle ([`crate::list::recycle`]): the states and
+/// the host lists of lists that have run are gathered in a thread-local
+/// scratch and given back under one lock each, not one lock per list
+/// (`LARP_OPT_LIST_REUSE`, default on). Off: each is given back as it comes.
+#[inline]
+pub(crate) fn opt_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
