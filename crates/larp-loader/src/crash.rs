@@ -730,12 +730,30 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
-/// `module+rva`, or the bare address.
+/// `module+rva`, followed by the nearest export and the offset from it when
+/// the module has one at or below the address; the bare address when it is
+/// in no module.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    let Some((name, base)) = module_at(address) else {
+        return format!("{address:#x}");
+    };
+    let rva = address - base;
+    let Ok(rva32) = u32::try_from(rva) else {
+        return format!("{name}+{rva:#x}");
+    };
+    let mut symbol = [0u8; MAX_EXPORT_NAME];
+    match nearest_export(base, rva32, &mut symbol) {
+        // A static fallback for a non-UTF-8 name: `from_utf8` allocates nothing.
+        Some((len, export)) => {
+            let symbol = std::str::from_utf8(&symbol[..len]).unwrap_or("<export>");
+            format!("{name}+{rva:#x} {symbol}+{:#x}", rva32 - export)
+        }
+        None => format!("{name}+{rva:#x}"),
+    }
 }
 
-fn module_of(address: usize) -> Option<String> {
+/// The module containing `address`: its file name and base address.
+fn module_at(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -752,8 +770,138 @@ fn module_of(address: usize) -> Option<String> {
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_owned();
+    Some((name, module as usize))
+}
+
+/// `module+rva`, without a symbol (for the memory map's prose).
+fn module_of(address: usize) -> Option<String> {
+    let (name, base) = module_at(address)?;
+    Some(format!("{name}+{:#x}", address - base))
+}
+
+/// Longest export name kept for a report; longer ones are cut, and the
+/// offset after them is still exact.
+const MAX_EXPORT_NAME: usize = 128;
+
+/// Where the PE32+ optional header keeps its fields.
+const OPTIONAL_MAGIC: usize = 0;
+const OPTIONAL_SIZE_OF_IMAGE: usize = 56;
+const OPTIONAL_DIRECTORIES: usize = 112;
+const PE32_PLUS_MAGIC: u16 = 0x20b;
+/// The export directory is data directory 0.
+const EXPORT_DIRECTORY_INDEX: usize = 0;
+/// `IMAGE_EXPORT_DIRECTORY` fields used here.
+const EXPORT_NUMBER_OF_NAMES: usize = 0x18;
+const EXPORT_ADDRESS_OF_FUNCTIONS: usize = 0x1c;
+const EXPORT_ADDRESS_OF_NAMES: usize = 0x20;
+const EXPORT_ADDRESS_OF_NAME_ORDINALS: usize = 0x24;
+/// A loaded image's PE headers are mapped in its first page.
+const HEADER_ROOM: usize = 0x1000;
+
+fn read_u8(base: usize, size: usize, at: usize) -> Option<u8> {
+    if at >= size {
+        return None;
+    }
+    let address = base.checked_add(at)?;
+    // SAFETY: `at` is inside the module's image, which is mapped and readable.
+    Some(unsafe { (address as *const u8).read() })
+}
+
+fn read_u16(base: usize, size: usize, at: usize) -> Option<u16> {
+    if at.checked_add(2)? > size {
+        return None;
+    }
+    let address = base.checked_add(at)?;
+    // SAFETY: as in `read_u8`; the two bytes are inside the image.
+    Some(unsafe { (address as *const u16).read_unaligned() })
+}
+
+fn read_u32(base: usize, size: usize, at: usize) -> Option<u32> {
+    if at.checked_add(4)? > size {
+        return None;
+    }
+    let address = base.checked_add(at)?;
+    // SAFETY: as in `read_u8`; the four bytes are inside the image.
+    Some(unsafe { (address as *const u32).read_unaligned() })
+}
+
+/// The named export with the largest RVA at or below `rva` in the module at
+/// `base`, written (NUL-terminated, cut to `name`) into `name`; returns its
+/// stored length and RVA.
+///
+/// Walks the image's own export directory using only stack locals, so it
+/// allocates nothing on the fault path, and bounds every read against
+/// `SizeOfImage`, so a damaged directory yields `None` instead of a wild read.
+fn nearest_export(base: usize, rva: u32, name: &mut [u8]) -> Option<(usize, u32)> {
+    let pe = read_u32(base, HEADER_ROOM, 0x3c)? as usize;
+    if read_u32(base, HEADER_ROOM, pe)? != 0x0000_4550 {
+        return None;
+    }
+    let optional = pe.checked_add(24)?;
+    if read_u16(base, HEADER_ROOM, optional.checked_add(OPTIONAL_MAGIC)?)? != PE32_PLUS_MAGIC {
+        return None;
+    }
+    let size =
+        read_u32(base, HEADER_ROOM, optional.checked_add(OPTIONAL_SIZE_OF_IMAGE)?)? as usize;
+    let directory = optional.checked_add(OPTIONAL_DIRECTORIES + EXPORT_DIRECTORY_INDEX * 8)?;
+    let export_rva = read_u32(base, size, directory)? as usize;
+    if export_rva == 0 {
+        return None;
+    }
+    let header = |field: usize| read_u32(base, size, export_rva.checked_add(field)?);
+    let number_of_names = header(EXPORT_NUMBER_OF_NAMES)? as usize;
+    let functions = header(EXPORT_ADDRESS_OF_FUNCTIONS)? as usize;
+    let names = header(EXPORT_ADDRESS_OF_NAMES)? as usize;
+    let ordinals = header(EXPORT_ADDRESS_OF_NAME_ORDINALS)? as usize;
+    // A damaged count cannot spin the walk: the name table must fit the image.
+    let max_names = size.checked_sub(names).map_or(0, |room| room / 4);
+    let count = number_of_names.min(max_names);
+    let mut best: Option<(u32, u32)> = None; // (function rva, name rva)
+    for i in 0..count {
+        let Some(name_rva) = read_u32(base, size, names + i * 4) else {
+            continue;
+        };
+        let Some(ordinal) = read_u16(base, size, ordinals + i * 2) else {
+            continue;
+        };
+        let Some(function) = read_u32(base, size, functions + ordinal as usize * 4) else {
+            continue;
+        };
+        if function == 0 || function > rva {
+            continue;
+        }
+        if best.is_none_or(|(best, _)| function > best) {
+            best = Some((function, name_rva));
+        }
+    }
+    let (function, name_rva) = best?;
+    let stored = copy_export_name(base, size, name_rva as usize, name)?;
+    Some((stored, function))
+}
+
+/// Copies the NUL-terminated export name at `name_rva` into `out`, cut to fit
+/// with a terminator; returns how many bytes were stored. Stops at the buffer's
+/// end, so a damaged name cannot make it walk the whole image.
+fn copy_export_name(base: usize, size: usize, mut at: usize, out: &mut [u8]) -> Option<usize> {
+    if out.len() < 2 {
+        return None;
+    }
+    let mut stored = 0;
+    while stored + 1 < out.len() {
+        let byte = read_u8(base, size, at)?;
+        if byte == 0 {
+            break;
+        }
+        out[stored] = byte;
+        stored += 1;
+        at = at.checked_add(1)?;
+    }
+    if stored == 0 {
+        return None;
+    }
+    out[stored] = 0;
+    Some(stored)
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1088,5 +1236,96 @@ mod report_tests {
         assert!(diagnostic_bytes::<4>(end - 2).is_none());
         // SAFETY: release the entire reservation.
         assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    /// A minimal PE32+ image in memory with one export directory: `exports`
+    /// as (name, function rva) in table order. RVAs equal buffer offsets.
+    fn export_image(exports: &[(&str, u32)]) -> Vec<u8> {
+        const LFANEW: usize = 0x80;
+        const OPTIONAL: usize = LFANEW + 24;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const EXPORT_DIR: usize = 0x200;
+        const NAMES: usize = 0x300;
+        const ORDINALS: usize = 0x400;
+        const FUNCTIONS: usize = 0x500;
+        const STRINGS: usize = 0x600;
+        let mut image = vec![0u8; 0x2000];
+        let put = |image: &mut [u8], at: usize, v: u32| {
+            image[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut image, 0x3c, LFANEW as u32);
+        image[LFANEW..LFANEW + 4].copy_from_slice(b"PE\0\0");
+        image[OPTIONAL..OPTIONAL + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        put(&mut image, OPTIONAL + 56, 0x2000); // SizeOfImage
+        put(&mut image, OPTIONAL + 108, 16); // NumberOfRvaAndSizes
+        if exports.is_empty() {
+            return image;
+        }
+        put(&mut image, DIRECTORIES, EXPORT_DIR as u32);
+        put(&mut image, DIRECTORIES + 4, 0x40);
+        put(&mut image, EXPORT_DIR + 0x14, exports.len() as u32);
+        put(&mut image, EXPORT_DIR + 0x18, exports.len() as u32);
+        put(&mut image, EXPORT_DIR + 0x1c, FUNCTIONS as u32);
+        put(&mut image, EXPORT_DIR + 0x20, NAMES as u32);
+        put(&mut image, EXPORT_DIR + 0x24, ORDINALS as u32);
+        let mut string_at = STRINGS;
+        for (i, &(name, rva)) in exports.iter().enumerate() {
+            put(&mut image, NAMES + i * 4, string_at as u32);
+            image[ORDINALS + i * 2..ORDINALS + i * 2 + 2]
+                .copy_from_slice(&(i as u16).to_le_bytes());
+            put(&mut image, FUNCTIONS + i * 4, rva);
+            image[string_at..string_at + name.len()].copy_from_slice(name.as_bytes());
+            string_at += name.len() + 1; // the NUL terminator stays zero
+        }
+        image
+    }
+
+    fn nearest(image: &[u8], rva: u32, capacity: usize) -> Option<(String, u32)> {
+        let mut name = vec![0u8; capacity];
+        let (len, export) = nearest_export(image.as_ptr() as usize, rva, &mut name)?;
+        Some((String::from_utf8_lossy(&name[..len]).into_owned(), export))
+    }
+
+    #[test]
+    fn nearest_export_picks_the_highest_export_at_or_below() {
+        let image = export_image(&[("alpha", 0x100), ("gamma", 0x150), ("beta", 0x200)]);
+        assert_eq!(nearest(&image, 0x180, 64), Some(("gamma".into(), 0x150)));
+        assert_eq!(nearest(&image, 0x200, 64), Some(("beta".into(), 0x200)));
+        assert_eq!(nearest(&image, 0x1000, 64), Some(("beta".into(), 0x200)));
+    }
+
+    #[test]
+    fn nearest_export_below_every_export_finds_nothing() {
+        let image = export_image(&[("alpha", 0x100)]);
+        assert_eq!(nearest(&image, 0x50, 64), None);
+    }
+
+    #[test]
+    fn nearest_export_without_a_directory_finds_nothing() {
+        let image = export_image(&[]);
+        assert_eq!(nearest(&image, 0x180, 64), None);
+    }
+
+    #[test]
+    fn a_long_export_name_is_truncated_and_terminated() {
+        let long = "x".repeat(300);
+        let image = export_image(&[(long.as_str(), 0x100)]);
+        let mut name = [0u8; 8];
+        let (len, export) = nearest_export(image.as_ptr() as usize, 0x180, &mut name).unwrap();
+        assert_eq!(export, 0x100);
+        assert_eq!(len, 7);
+        assert_eq!(&name[..7], b"xxxxxxx");
+        assert_eq!(name[7], 0);
+    }
+
+    #[test]
+    fn garbage_headers_find_nothing() {
+        let image = vec![0u8; 0x1000];
+        assert_eq!(nearest(&image, 0x180, 64), None);
     }
 }
