@@ -497,6 +497,11 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The GPU address of each scratch chunk's buffer, by the chunk (its
+    /// buffer, as a number): what a promoted `SLOT_TABLES` root view binds
+    /// instead of the chunk's raw-view descriptor. Dropped with
+    /// `list_views`.
+    chunk_gpus: crate::host::FastMap<usize, u64>,
     /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
@@ -2749,6 +2754,21 @@ enum Arg {
     Constants,
 }
 
+/// The root argument a stage sends for its one-view table at `param`: the
+/// promoted root view at its own parameter with `view`, else the table with
+/// `table`.
+fn table_argument(
+    promoted: Option<u32>,
+    param: u32,
+    table: u64,
+    view: Option<u64>,
+) -> Option<(u32, Arg, u64)> {
+    match promoted {
+        Some(promoted) => view.map(|view| (promoted, Arg::Srv, view)),
+        None => Some((param, Arg::Table, table)),
+    }
+}
+
 const HAD_INLINE_WORDS: usize = 32;
 
 /// One root parameter's argument as the host list has it.
@@ -3072,6 +3092,7 @@ impl State {
             lent,
             singles,
             list_views,
+            chunk_gpus,
             byte_views,
             own_cache_list,
             own_table_cache,
@@ -3155,6 +3176,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        chunk_gpus.reuse();
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
@@ -4386,11 +4408,19 @@ impl State {
                     }
                     if srv && slot == larp_shader::emit::SLOT_TABLES {
                         // Ours: the stage's table lists, a one-view table of
-                        // the scratch chunk that holds them.
-                        if let Some(handle) = list_view {
+                        // the scratch chunk that holds them - or, promoted,
+                        // the chunk itself as a root view.
+                        if let Some((handle, chunk)) = list_view {
+                            let promoted = stage.promoted_table(slot);
+                            let view = promoted.and_then(|_| self.chunk_gpus.get(&chunk).copied());
+                            let Some((param, arg, value)) = table_argument(promoted, param, handle.ptr, view)
+                            else {
+                                once!("draw: dropped, a promoted table's chunk has no known address");
+                                return false;
+                            };
                             // SAFETY: an open list; the slot is in the bound
                             // view heap and the list holds the chunk.
-                            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                            unsafe { self.sent.set(list, compute, param, arg, value) };
                         }
                         continue;
                     }
@@ -6312,7 +6342,7 @@ impl State {
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
-    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+    ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, usize)> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -6365,7 +6395,7 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
-    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+    ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, usize)> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let TableScratch { words, starts, selected, twins, viewed, kinds, snapshot } = scratch;
@@ -6778,7 +6808,7 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
-        Some(host.gpu_handle(view))
+        Some((host.gpu_handle(view), target))
     }
 
     /// Makes `built` the list of the view table at `table`, descriptor
@@ -7289,6 +7319,10 @@ impl State {
             return None;
         };
         let chunk = buffer.as_raw() as usize;
+        // The chunk's own address, for a promoted root view of its lists
+        // (`SLOT_TABLES`): the raw view below names the same buffer at 0.
+        // SAFETY: a live buffer, held by the list for this call.
+        self.chunk_gpus.insert(chunk, unsafe { buffer.GetGPUVirtualAddress() });
         if !(self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk)
             && !self.list_views.contains_key(&(heap_key, chunk))
         {
@@ -9078,6 +9112,17 @@ mod tests {
         assert!(!State::heap_table_hit(cached, 8, heaps), "another list");
         assert!(!State::heap_table_hit(cached, 7, [12, 0]), "another heap");
         assert!(!State::heap_table_hit((7, heaps, 0), 7, heaps), "no table address yet");
+    }
+
+    #[test]
+    fn a_promoted_one_view_table_binds_its_view_at_the_promoted_parameter() {
+        let (param, arg, value) = table_argument(None, 3, 0x1000, None).unwrap();
+        assert_eq!((param, value), (3, 0x1000));
+        assert!(matches!(arg, Arg::Table));
+        let (param, arg, value) = table_argument(Some(7), 3, 0x1000, Some(0x2000)).unwrap();
+        assert_eq!((param, value), (7, 0x2000));
+        assert!(matches!(arg, Arg::Srv));
+        assert!(table_argument(Some(7), 3, 0x1000, None).is_none(), "no view address, no promoted bind");
     }
 
     #[test]

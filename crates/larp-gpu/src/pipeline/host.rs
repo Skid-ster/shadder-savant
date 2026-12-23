@@ -21,6 +21,9 @@ use windows::core::{Interface, PCSTR};
 use super::{Shader, Translated};
 use crate::host::host;
 
+use crate::host::root_promote;
+use root_promote::{PromotionOptions, ReflectedBinding, ReflectedClass, ReflectedViewShape, plan_root_binding_promotion};
+
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 
@@ -595,6 +598,11 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Its one-view table bindings promoted into root descriptors
+    /// (`LARP_ROOT_BINDING_PROMOTION`): (title root slot, host root
+    /// parameter). The bind path sends the view itself at that parameter
+    /// instead of the table's handle.
+    pub(crate) promoted: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -758,6 +766,63 @@ impl Plan {
     }
 }
 
+/// The byte range a promoted root descriptor covers when nothing can bound
+/// it at signature build: from the view's offset to the end of its resource.
+/// The bind path knows the live range; a pending-write range of size zero is
+/// read as unbounded, so this is an exact conservative bound, not a guess.
+const UNBOUNDED_BYTE_RANGE: u64 = u64::MAX;
+
+/// The host root parameter a one-view table binding at `slot` is promoted
+/// to, or none. `first` is the root parameter the promotion would take and
+/// `reserved` the DWORDs the signature's other parameters cost.
+///
+/// The planner decides, with the range unbounded ([`UNBOUNDED_BYTE_RANGE`]):
+/// a one-descriptor, non-dynamic raw buffer view is what a root descriptor
+/// names, and the bind path tracks the live range of what it binds.
+fn promoted_table_parameter(slot: u8, first: u32, reserved: u32, enabled: bool) -> Option<u32> {
+    let binding = ReflectedBinding {
+        cls: ReflectedClass::Srv,
+        space: ROOT_CBV_SPACE,
+        base_register: u32::from(slot),
+        byte_size: UNBOUNDED_BYTE_RANGE,
+        view_shape: ReflectedViewShape::RawBuffer,
+        ..Default::default()
+    };
+    let options = PromotionOptions {
+        enabled,
+        reserved_cost_dwords: reserved,
+        first_root_parameter: first,
+        ..Default::default()
+    };
+    let plan = plan_root_binding_promotion(&[binding], &options);
+    plan.promoted.first().map(|descriptor| descriptor.root_parameter)
+}
+
+/// The root descriptor parameter of a promoted one-view table: the register
+/// and space the table had, typed as the view it names.
+fn promoted_root_parameter(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_ROOT_PARAMETER1 {
+    let flags = if kind == D3D12_ROOT_PARAMETER_TYPE_UAV {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+    } else {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    };
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: u32::from(slot),
+                RegisterSpace: ROOT_CBV_SPACE,
+                Flags: flags,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
@@ -768,6 +833,12 @@ impl Stage {
             self.shader.translated()
         }
         .expect("host pipelines are made from translated shaders")
+    }
+
+    /// The host root parameter a promoted one-view table binding at `slot`
+    /// takes, if it was promoted.
+    pub(crate) fn promoted_table(&self, slot: u8) -> Option<u32> {
+        self.promoted.iter().find(|&&(s, _)| s == slot).map(|&(_, param)| param)
     }
 }
 
@@ -1002,6 +1073,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                promoted: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
@@ -1060,6 +1132,24 @@ impl HostPipeline {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
                     if tabled {
+                        // A one-view table of a single raw buffer can be a
+                        // root descriptor instead, when the run opted in and
+                        // the signature budget holds: the planner decides.
+                        // Its live range is tracked at bind.
+                        if kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            && slot == larp_shader::emit::SLOT_TABLES
+                            && let Some(param) = promoted_table_parameter(
+                                slot,
+                                params.len() as u32,
+                                params.len() as u32,
+                                root_promote::root_binding_promotion_enabled(),
+                            )
+                        {
+                            stage.promoted.push((slot, param));
+                            out.push((slot, param));
+                            params.push(promoted_root_parameter(kind, slot, visibility));
+                            continue;
+                        }
                         // Descriptors for both `SLOT_TABLES` and root UAV
                         // one-view tables are written before
                         // `Set*RootDescriptorTable` and held in `self.dynamic`
@@ -2098,6 +2188,33 @@ mod tests {
         assert!(blob.is_some());
     }
 
+    #[test]
+    fn a_promoted_one_view_table_serializes_as_a_root_descriptor() {
+        let params = [promoted_root_parameter(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            larp_shader::emit::SLOT_TABLES,
+            D3D12_SHADER_VISIBILITY_ALL,
+        )];
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: root_flags(false, false, true, false, true),
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        // SAFETY: live stack description with valid pointers.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
+        assert!(res.is_ok(), "root signature serialization failed: {res:?}");
+        assert!(blob.is_some());
+    }
+
     /// Builds a minimal DXBC container holding the given `(fourcc, data)` parts.
     fn dxbc_container(parts: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
         let header_len = 32 + 4 * parts.len();
@@ -2389,5 +2506,14 @@ mod tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn a_one_view_table_is_promoted_only_when_the_switch_is_on_and_the_budget_holds() {
+        let slot = larp_shader::emit::SLOT_TABLES;
+        assert_eq!(promoted_table_parameter(slot, 5, 5, false), None, "the switch is off by default");
+        assert_eq!(promoted_table_parameter(slot, 5, 5, true), Some(5));
+        // 63 DWORDs reserved leaves room for no root descriptor (2 DWORDs).
+        assert_eq!(promoted_table_parameter(slot, 63, 63, true), None, "the 64-DWORD budget is honoured");
     }
 }
