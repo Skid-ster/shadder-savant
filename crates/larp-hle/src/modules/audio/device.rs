@@ -13,6 +13,9 @@ use std::sync::{Mutex, OnceLock};
 
 use super::E_FAIL;
 
+#[path = "spatial.rs"]
+mod spatial;
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid {
@@ -268,6 +271,7 @@ fn probe() -> Result<(), String> {
                 return Err(format!("no default render device ({hr:#x})"));
             }
             let activate = std::mem::transmute::<usize, ActivateFn>(*table(device).add(3));
+            let spatial = spatial::install(device);
             let hr = activate(
                 device,
                 &IID_AUDIO_CLIENT,
@@ -277,8 +281,8 @@ fn probe() -> Result<(), String> {
             );
             let wasapi = hr >= 0 && !client.is_null()
                 && AUDIO_CLIENT.install(table(client), INITIALIZE, h_initialize as InitFn as usize);
-            if wasapi {
-                tracing::info!(wasapi, "audio endpoint hooks");
+            if spatial || wasapi {
+                tracing::info!(spatial, wasapi, "audio endpoint hooks");
                 Ok(())
             } else {
                 Err(format!("endpoint hooks unavailable (WASAPI {hr:#x})"))

@@ -49,6 +49,10 @@ impl Timing {
 pub(in crate::modules) static PACER_OVERSHOOT: Timing = Timing::new();
 pub(in crate::modules) static PACER_HIGH_RES: Counter = Counter::new();
 pub(in crate::modules) static PACER_HOST_SLEEP: Counter = Counter::new();
+/// Spatial render streams whose 5.1 static mask was relabeled Side->Back.
+pub(in crate::modules) static SPATIAL_RELABELED: Counter = Counter::new();
+/// Spatial objects whose Side kind was relabeled to Back.
+pub(in crate::modules) static SPATIAL_OBJECT_REMAP: Counter = Counter::new();
 
 pub(super) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -75,13 +79,22 @@ fn report() {
     let pacer_hr = PACER_HIGH_RES.take();
     let pacer_sleep = PACER_HOST_SLEEP.take();
     let (pacer_late, pacer_max_us) = PACER_OVERSHOOT.take();
-    if pacer_hr > 0 || pacer_sleep > 0 || pacer_late > 0 {
+    let spatial_relabeled = SPATIAL_RELABELED.take();
+    let spatial_object_remaps = SPATIAL_OBJECT_REMAP.take();
+    if pacer_hr > 0
+        || pacer_sleep > 0
+        || pacer_late > 0
+        || spatial_relabeled > 0
+        || spatial_object_remaps > 0
+    {
         tracing::info!(
             window_s = 10,
             pacer_hr,
             pacer_sleep,
             pacer_late,
             pacer_max_us,
+            spatial_relabeled,
+            spatial_object_remaps,
             "audio diagnostics"
         );
     }
