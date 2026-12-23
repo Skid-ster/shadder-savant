@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod root_promote;
 mod sweepfree;
 mod sweepthread;
 pub(crate) mod sendprep;
