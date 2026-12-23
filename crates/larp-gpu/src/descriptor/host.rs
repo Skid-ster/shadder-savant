@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+#[path = "v2_fast.rs"]
+pub(crate) mod v2_fast;
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -55,6 +58,12 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
+    /// The lock-free allocator behind `LARP_V2_DESC_FAST`
+    /// (`descriptor/v2_fast.rs`): when set, `next` is left alone and the pool
+    /// owns the dynamic slots and their kept bits. Default off (None), so
+    /// the mutex path above stays authoritative unless the environment asks
+    /// for the fast one.
+    fast_pool: Option<v2_fast::AtomicSlotPool>,
     /// Dynamic slots (`index >= dynamic_base`) that currently hold a resource
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
@@ -532,6 +541,16 @@ impl HostHeap {
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // Default off: the pool exists only when the environment asks for it.
+        // Its fixed slots are never handed out, as in `DynamicSlots::new`.
+        let fast_pool = (!sampler && dynamic != 0 && v2_fast::enabled()).then(|| {
+            let pool = v2_fast::AtomicSlotPool::new(dynamic);
+            let fixed = fixed.min(dynamic);
+            if fixed != 0 {
+                assert_eq!(pool.alloc(fixed), Some(0));
+            }
+            pool
+        });
         let h = HostHeap {
             heap,
             cpu,
@@ -560,6 +579,7 @@ impl HostHeap {
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
             next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            fast_pool,
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1228,14 +1248,19 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough { guard.take(n as usize) } else { None };
-        let Some(first) = found else {
-            if enough {
+        let found = if let Some(pool) = &self.fast_pool {
+            pool.alloc(n)
+        } else {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+                && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            let found = if enough { guard.take(n as usize).map(|first| first as u32) } else { None };
+            if found.is_none() && enough {
                 self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
+            found
+        };
+        let Some(first) = found else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
             #[cfg(feature = "diagnostics")]
@@ -1248,10 +1273,15 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        if self.fast_pool.is_none() {
+            self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        Some(self.dynamic_base + first as u32)
+        drawstat::free_left(self.fast_pool.as_ref().map_or_else(
+            || self.free.load(std::sync::atomic::Ordering::Relaxed),
+            v2_fast::AtomicSlotPool::free,
+        ));
+        Some(self.dynamic_base + first)
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -1617,6 +1647,24 @@ impl HostHeap {
         if start >= end {
             return;
         }
+        if let Some(pool) = &self.fast_pool {
+            // The pool clears a slot's taken bit only after this callback: the
+            // old resource is out of `kept` before the slot can be claimed.
+            let mut old = Vec::new();
+            pool.release_with(at, n, |slot| {
+                let index = (self.dynamic_base + slot) as usize;
+                if let Some(word) = self.kept_dynamic.get(slot as usize / 64) {
+                    word.fetch_and(!(1u64 << (slot % 64)), std::sync::atomic::Ordering::AcqRel);
+                }
+                if let Some(resource) = self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    old.push(resource);
+                }
+            });
+            for resource in old {
+                crate::host::retire(resource);
+            }
+            return;
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
@@ -1713,6 +1761,13 @@ impl HostHeap {
                 self.kept_dynamic[w].fetch_or(bit, std::sync::atomic::Ordering::Release);
             } else {
                 self.kept_dynamic[w].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(pool) = &self.fast_pool {
+                if kept {
+                    pool.mark_kept(rel);
+                } else {
+                    pool.clear_kept(rel);
+                }
             }
         }
     }
@@ -4547,6 +4602,22 @@ mod tests {
         let uav = format_support(format).contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW);
         assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), uav);
+    }
+
+    #[test]
+    fn fast_pool_allocates_runs_and_reclaims_exactly() {
+        let pool = v2_fast::AtomicSlotPool::new(130);
+        assert_eq!(pool.alloc(130), Some(0), "a run over every word");
+        assert_eq!(pool.alloc(1), None, "the pool is full");
+        assert_eq!(pool.release_with(0, 130, |_| {}), 130);
+        assert_eq!(pool.alloc(130), Some(0));
+
+        let short = v2_fast::AtomicSlotPool::new(70);
+        assert_eq!(short.alloc(1), Some(0));
+        assert_eq!(short.alloc(64), Some(1), "64 slots across the word boundary");
+        assert_eq!(short.alloc(16), None, "the last word is padded");
+        assert_eq!(short.release_with(1, 64, |_| {}), 64);
+        assert_eq!(short.alloc(64), Some(1));
     }
 
     #[test]

@@ -674,6 +674,12 @@ impl Drop for Live {
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+/// The lock-free change ring used instead of [`CHANGES`] when
+/// `LARP_V2_DESC_FAST` is on (`super::host::v2_fast`). It keeps the same
+/// number of changes as the log, so a window the log would answer is
+/// answered. Default off: the log above stays authoritative.
+static RING: std::sync::LazyLock<super::host::v2_fast::AtomicChangeRing> =
+    std::sync::LazyLock::new(|| super::host::v2_fast::AtomicChangeRing::with_capacity(LOG));
 
 /// Mip handles are names with bit 62 set, never buffer addresses. Keep
 /// their exchanges out of the buffer history: a change of SEQ also drops
@@ -752,7 +758,10 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
-    {
+    if super::host::v2_fast::enabled() {
+        // The ring publishes the count itself, under its writer lock.
+        RING.push_with_seq(start, end, &SEQ);
+    } else {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
@@ -869,6 +878,9 @@ pub(crate) fn moved() -> u64 {
 /// `find` taken while it was this count is what `find` gives while it still
 /// is.
 pub(crate) fn seq() -> u64 {
+    if super::host::v2_fast::enabled() {
+        return RING.seq();
+    }
     SEQ.load(SeqCst)
 }
 
@@ -879,6 +891,9 @@ pub(crate) fn seq() -> u64 {
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
+    }
+    if super::host::v2_fast::enabled() {
+        return RING.changes_in(after, upto);
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     let range = super::history_window(log.front()?.0, log.len(), after, upto)?;
@@ -898,6 +913,9 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+    if super::host::v2_fast::enabled() {
+        return RING.met_since(stamp, (start, end));
+    }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     met_in(&log, stamp, (start, end))
 }
