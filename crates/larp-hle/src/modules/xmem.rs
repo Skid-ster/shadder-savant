@@ -101,6 +101,213 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+// The low 4 GiB cushion (upstream blackwall #526,
+// `src/runtime/low4g_cushion.cpp`): a virtual-only reservation held below
+// 4 GiB for 32-bit requests, because the host driver's shader compiler
+// library can take much of the low range before the title's own 32-bit pools
+// run. It is given back the moment a 32-bit request finds no free run there,
+// so it is never what starves the title: it only ever holds address space the
+// title asked for first, and a request that cannot be placed without it takes
+// it back and is retried.
+//
+// Upstream reserves before the host D3D12 device is created and releases
+// from the title's `VirtualAlloc` no-room path (`low4g_cushion.cpp:60-73`,
+// `:297-325`, `src/runtime/hle_api.cpp:976`). Here the first 32-bit XMem
+// request reserves it and a failed one releases it: this module is where
+// this tree serves 32-bit XMem memory (`address_range`,
+// `XMemAllocDefault`). Behind `LARP_LOW4G_CUSHION`, off until an in-game run
+// proves it (upstream's `BLACKWALL_LOW4G_CUSHION` is on by default,
+// `include/blackwall/runtime/low4g_cushion.h:16-18`).
+
+/// The cushion's size, 512 MiB (`kLow4gCushionDefaultBytes`,
+/// `low4g_cushion.h:28`).
+const CUSHION_BYTES: usize = 512 * MIB;
+/// The 32-bit address space's limit: the cushion lies wholly below it
+/// (`kLow4gCushionLimitBytes`, `low4g_cushion.h:29`).
+const CUSHION_LIMIT: usize = 1 << 32;
+/// The lowest address the cushion may start at (`low4g_cushion.cpp:64`).
+const CUSHION_LOWEST: usize = 0x1_0000;
+
+/// Whether the low 4 GiB cushion is on: `LARP_LOW4G_CUSHION` is `1`, `on` or
+/// `true` (any case). Off by default in this tree until an in-game run
+/// proves it, like `LARP_XMEM_LAZY_COMMIT` (`lazy_commit_on`); upstream's
+/// switch is on by default and off only for the exact spellings "0", "off",
+/// "false", "OFF" and "FALSE" (`low4g_cushion.cpp:205-219`).
+fn cushion_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LOW4G_CUSHION")
+            .ok()
+            .is_some_and(|value| cushion_switch_is_on(&value))
+    })
+}
+
+/// Whether a switch value turns the cushion on (see [`cushion_on`]).
+fn cushion_switch_is_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+}
+
+/// One low 4 GiB cushion over an injected reservation backend (`reserve`
+/// answers a base, 0 for failure; `release` gives one back), so the reserve,
+/// the release under pressure and the refusal of a wrong answer are proven
+/// without host layout: upstream's `Low4gCushion` class
+/// (`low4g_cushion.cpp:221-259`).
+struct Low4gCushion<R, F> {
+    bytes: usize,
+    reserve: R,
+    release: F,
+    base: usize,
+    attempted: bool,
+    no_room_logged: bool,
+}
+
+impl<R: FnMut(usize) -> usize, F: FnMut(usize) -> bool> Low4gCushion<R, F> {
+    fn new(bytes: usize, reserve: R, release: F) -> Self {
+        Self {
+            bytes,
+            reserve,
+            release,
+            base: 0,
+            attempted: false,
+            no_room_logged: false,
+        }
+    }
+
+    fn held(&self) -> bool {
+        self.base != 0
+    }
+
+    /// Whether the cushion lies wholly below 4 GiB: a base below the limit
+    /// with room for all its bytes (`CushionFitsBelowLimit`,
+    /// `low4g_cushion.cpp:84-89`).
+    fn fits(&self, base: usize) -> bool {
+        base != 0 && self.bytes != 0 && base < CUSHION_LIMIT && self.bytes <= CUSHION_LIMIT - base
+    }
+
+    /// Reserves once (a held or already-attempted cushion is left alone) and
+    /// refuses a base not wholly below 4 GiB, giving it back first. Whether
+    /// the cushion is held after this.
+    fn reserve(&mut self) -> bool {
+        if self.attempted {
+            return self.held();
+        }
+        self.attempted = true;
+        let base = (self.reserve)(self.bytes);
+        self.base = if base != 0 && !self.fits(base) {
+            (self.release)(base);
+            0
+        } else {
+            base
+        };
+        self.held()
+    }
+
+    /// Gives a held cushion back on the no-room path, and notes that path
+    /// for the caller's one line. Whether a cushion was released, so the
+    /// caller retries its placement (`ReleaseForNoRoom`,
+    /// `low4g_cushion.cpp:243-259`).
+    fn release_for_no_room(&mut self) -> bool {
+        let mut released = false;
+        if self.base != 0 && (self.release)(self.base) {
+            self.base = 0;
+            released = true;
+        }
+        self.no_room_logged = true;
+        released
+    }
+}
+
+/// The process's cushion: one, shared by every 32-bit request.
+static CUSHION: LazyLock<Mutex<Low4gCushion<fn(usize) -> usize, fn(usize) -> bool>>> =
+    LazyLock::new(|| Mutex::new(Low4gCushion::new(CUSHION_BYTES, reserve_below_4g, release_at)));
+
+fn cushion() -> MutexGuard<'static, Low4gCushion<fn(usize) -> usize, fn(usize) -> bool>> {
+    CUSHION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reserves `bytes` at any address below 4 GiB: `MEM_RESERVE` alone, so no
+/// commit charge and no page touched (`ReserveCushionBelow4GiB`,
+/// `low4g_cushion.cpp:60-73`).
+fn reserve_below_4g(bytes: usize) -> usize {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: CUSHION_LOWEST as *mut c_void,
+        HighestEndingAddress: (CUSHION_LIMIT - 1) as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: address space of our own; the parameter points at
+    // `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            bytes,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    at as usize
+}
+
+/// Gives the cushion's reservation back (`ReleaseCushion`,
+/// `low4g_cushion.cpp:75-78`).
+fn release_at(base: usize) -> bool {
+    // SAFETY: a reservation of ours, taken whole.
+    unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) != 0 }
+}
+
+/// Reserves the cushion before a 32-bit request is placed: once per process.
+fn reserve_cushion() {
+    let mut cushion = cushion();
+    if cushion.attempted {
+        return;
+    }
+    let held = cushion.reserve();
+    let base = cushion.base;
+    drop(cushion);
+    if held {
+        tracing::debug!(
+            base = format_args!("{base:#x}"),
+            bytes = CUSHION_BYTES,
+            "low-4g cushion: reserved below 4 GiB"
+        );
+    } else {
+        tracing::debug!(bytes = CUSHION_BYTES, "low-4g cushion: reserve failed");
+    }
+}
+
+/// Gives the cushion back when a 32-bit request finds no free run below
+/// 4 GiB, so it is retried: whether one was released. One line is written on
+/// the first no-room path of the process, as upstream's is.
+fn release_cushion_for_no_room(request: usize) -> bool {
+    let mut cushion = cushion();
+    let first = !cushion.no_room_logged;
+    let released = cushion.release_for_no_room();
+    drop(cushion);
+    if first {
+        tracing::warn!(
+            bytes = request,
+            cushion_released = released,
+            "no free run below 4 GiB for a 32-bit request"
+        );
+    }
+    released
+}
+
+/// Runs `attempt` (0 for failure) and, when it finds no room and `released`
+/// gives a cushion back, runs it once more: the answer of the retry.
+fn retry_after_no_room(mut attempt: impl FnMut() -> usize, released: impl FnOnce() -> bool) -> usize {
+    let at = attempt();
+    if at == 0 && released() {
+        return attempt();
+    }
+    at
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -161,23 +368,33 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // A 32-bit request competes for the low range with everything else the
+    // process reserves there; the cushion holds a run for it, and is given
+    // back (below) when the request finds no room.
+    let cushion = flags & ADDRESS_32BIT != 0 && cushion_on();
+    if cushion {
+        reserve_cushion();
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
-    };
+    // parameter points at `requirements`, which outlives the calls.
+    let at = retry_after_no_room(
+        || unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            ) as usize
+        },
+        || cushion && release_cushion_for_no_room(size),
+    ) as *mut c_void;
     if base.is_null() {
         tracing::debug!(
             size,
@@ -1838,5 +2055,224 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+}
+
+#[cfg(test)]
+mod low4g_cushion_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// What a cushion's reservation backend answers, and what it was asked:
+    /// the injected backend of upstream's test
+    /// (`blackwall-core/tests/test_low4g_cushion.cpp:43-67`).
+    struct Backend {
+        answer: usize,
+        asked_bytes: usize,
+        reserve_calls: usize,
+        release_calls: usize,
+        released: Vec<usize>,
+        release_ok: bool,
+    }
+
+    impl Default for Backend {
+        fn default() -> Self {
+            Self {
+                answer: 0,
+                asked_bytes: 0,
+                reserve_calls: 0,
+                release_calls: 0,
+                released: Vec::new(),
+                release_ok: true,
+            }
+        }
+    }
+
+    /// A cushion over a backend the test keeps watching after it moved into
+    /// the cushion's closures.
+    fn cushion_over(
+        backend: &Rc<RefCell<Backend>>,
+        bytes: usize,
+    ) -> Low4gCushion<impl FnMut(usize) -> usize, impl FnMut(usize) -> bool> {
+        let reserving = backend.clone();
+        let releasing = backend.clone();
+        Low4gCushion::new(
+            bytes,
+            move |asked| {
+                let mut backend = reserving.borrow_mut();
+                backend.asked_bytes = asked;
+                backend.reserve_calls += 1;
+                backend.answer
+            },
+            move |base| {
+                let mut backend = releasing.borrow_mut();
+                backend.release_calls += 1;
+                backend.released.push(base);
+                backend.release_ok
+            },
+        )
+    }
+
+    /// The switch, off by default in this tree, and the limits of upstream's
+    /// cushion.
+    #[test]
+    fn the_switch_is_off_by_default_and_the_limits_are_upstreams() {
+        assert_eq!(CUSHION_BYTES, 512 * MIB);
+        assert_eq!(CUSHION_LIMIT, 1 << 32);
+        assert_eq!(CUSHION_LOWEST, 0x1_0000);
+        for off in ["", "0", "off", "false", "OFF", "FALSE", "no"] {
+            assert!(!cushion_switch_is_on(off), "{off:?}");
+        }
+        for on in ["1", "on", "true", " ON ", "True"] {
+            assert!(cushion_switch_is_on(on), "{on:?}");
+        }
+    }
+
+    /// Reserve once, and give back on the no-room path once: a released
+    /// cushion is never reserved again (upstream `TestReserveReleaseAndNoRoomLog`,
+    /// `test_low4g_cushion.cpp:84-127`).
+    #[test]
+    fn a_cushion_reserves_once_and_is_given_back_on_no_room() {
+        let backend = Rc::new(RefCell::new(Backend { answer: 0x2000_0000, ..Default::default() }));
+        let mut cushion = cushion_over(&backend, CUSHION_BYTES);
+        assert!(!cushion.held() && !cushion.attempted);
+        assert!(cushion.reserve());
+        assert!(cushion.held() && cushion.attempted);
+        assert_eq!(cushion.base, 0x2000_0000);
+        assert_eq!(backend.borrow().asked_bytes, CUSHION_BYTES);
+        assert_eq!(backend.borrow().reserve_calls, 1);
+        // A second request leaves the cushion alone.
+        assert!(cushion.reserve());
+        assert_eq!(backend.borrow().reserve_calls, 1);
+        // No room: the base is handed back.
+        assert!(cushion.release_for_no_room());
+        assert!(!cushion.held());
+        assert_eq!(backend.borrow().release_calls, 1);
+        assert_eq!(backend.borrow().released, vec![0x2000_0000]);
+        // A later no-room request releases nothing, and reserves nothing.
+        assert!(!cushion.release_for_no_room());
+        assert_eq!(backend.borrow().release_calls, 1);
+        assert!(!cushion.reserve());
+        assert_eq!(backend.borrow().reserve_calls, 1);
+    }
+
+    /// A failed reservation is attempted once and holds nothing; a base not
+    /// wholly below 4 GiB is given back and refused (upstream
+    /// `TestFailedAndHighReservations`, `test_low4g_cushion.cpp:162-190`).
+    #[test]
+    fn a_base_not_wholly_below_4_gib_is_released_and_refused() {
+        let none = Rc::new(RefCell::new(Backend::default()));
+        let mut cushion = cushion_over(&none, 1024);
+        assert!(!cushion.reserve());
+        assert!(!cushion.held() && cushion.attempted);
+        assert_eq!(none.borrow().release_calls, 0);
+        assert!(!cushion.reserve());
+        assert_eq!(none.borrow().reserve_calls, 1);
+
+        for answer in [CUSHION_LIMIT, 0xFFFF_FC00] {
+            let backend = Rc::new(RefCell::new(Backend { answer, ..Default::default() }));
+            let mut cushion = cushion_over(&backend, 2048);
+            assert!(!cushion.reserve(), "{answer:#x}");
+            assert!(!cushion.held(), "{answer:#x}");
+            assert_eq!(backend.borrow().release_calls, 1, "{answer:#x}");
+            assert_eq!(backend.borrow().released, vec![answer], "{answer:#x}");
+        }
+        // The last byte exactly at the limit fits; one byte past does not.
+        let backend = Rc::new(RefCell::new(Backend::default()));
+        let cushion = cushion_over(&backend, 2048);
+        assert!(cushion.fits(CUSHION_LIMIT - 2048));
+        assert!(!cushion.fits(CUSHION_LIMIT - 2047));
+        assert!(!cushion.fits(0));
+    }
+
+    /// A release the host refuses keeps the base held for a later attempt
+    /// (upstream `TestFailedReleaseAndNonCopyable`,
+    /// `test_low4g_cushion.cpp:129-160`).
+    #[test]
+    fn a_failed_release_keeps_the_cushion_held() {
+        let backend = Rc::new(RefCell::new(Backend {
+            answer: 0x2000_0000,
+            release_ok: false,
+            ..Default::default()
+        }));
+        let mut cushion = cushion_over(&backend, CUSHION_BYTES);
+        assert!(cushion.reserve());
+        assert!(!cushion.release_for_no_room());
+        assert!(cushion.held());
+        assert_eq!(backend.borrow().release_calls, 1);
+        // Held for a later attempt, which asks the host again.
+        assert!(!cushion.release_for_no_room());
+        assert_eq!(backend.borrow().release_calls, 2);
+    }
+
+    /// A failed placement is retried once, and only after a cushion was
+    /// given back: the retry policy of the no-room path.
+    #[test]
+    fn a_failed_request_is_retried_once_after_a_cushion_is_given_back() {
+        // First attempt fails, the cushion is released, the retry lands.
+        let mut answers = [0usize, 0x1000].into_iter();
+        let mut releases = 0;
+        let at = retry_after_no_room(
+            || answers.next().unwrap(),
+            || {
+                releases += 1;
+                true
+            },
+        );
+        assert_eq!(at, 0x1000);
+        assert_eq!(releases, 1);
+        // A first-attempt success retries nothing.
+        let mut releases = 0;
+        let at = retry_after_no_room(
+            || 0x2000,
+            || {
+                releases += 1;
+                true
+            },
+        );
+        assert_eq!(at, 0x2000);
+        assert_eq!(releases, 0);
+        // Nothing to give back: no retry.
+        let mut releases = 0;
+        let at = retry_after_no_room(
+            || 0,
+            || {
+                releases += 1;
+                false
+            },
+        );
+        assert_eq!(at, 0);
+        assert_eq!(releases, 1);
+    }
+
+    /// The host path reserves a real virtual-only range below 4 GiB and
+    /// gives it back (upstream `TestRealHostReservation`,
+    /// `test_low4g_cushion.cpp:192-243`).
+    #[test]
+    fn the_host_can_reserve_a_cushion_below_4_gib() {
+        let mut cushion =
+            Low4gCushion::new(CUSHION_BYTES, reserve_below_4g as fn(usize) -> usize, release_at as fn(usize) -> bool);
+        assert!(cushion.reserve());
+        let base = cushion.base;
+        assert!(base >= CUSHION_LOWEST, "{base:#x}");
+        assert!(base < CUSHION_LIMIT, "{base:#x}");
+        assert!(CUSHION_BYTES <= CUSHION_LIMIT - base, "{base:#x}");
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query of our own reservation.
+        assert_ne!(
+            unsafe { VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(info.State, MEM_RESERVE);
+        assert!(info.RegionSize >= CUSHION_BYTES);
+        assert!(cushion.release_for_no_room());
+        // SAFETY: a plain query of the range just released.
+        assert_ne!(
+            unsafe { VirtualQueryEx(GetCurrentProcess(), base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(info.State, windows_sys::Win32::System::Memory::MEM_FREE);
     }
 }
