@@ -43,9 +43,10 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -4099,6 +4100,340 @@ pub(crate) fn kept_report(frames: f64) {
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
         LOST.swap(0, Ordering::Relaxed) as f64 / frames
     );
+    ahead_report(frames);
+}
+
+// ---- ahead of the draw (`LARP_BUFFER_AHEAD`) ----
+//
+// A host copy is normally made lazily at a draw's first fetch ([`find`] /
+// [`found`] -> [`lookup`]) on the recording thread. A write lock closing on a
+// taken buffer says its bytes are complete ([`taken_written`]), so the copy can
+// be made then on a below-normal-priority worker, bounded per frame and by the
+// bytes it holds idle, and the draw finds it. Ported from the lead forks'
+// `bufahead` (larp-more-better `bufahead.rs`, tequila-src `bufahead.rs`).
+
+/// `LARP_BUFFER_AHEAD`: 0 off (`0`/`off`), 1 report, 2 on (`1`/`on`/`true`).
+/// Default 0 (off): the lead forks default it on, this patch ships it off
+/// until an in-game run shows it (see `impl-shadow-copy-ahead.md`).
+fn ahead_mode() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| {
+        let v = std::env::var("LARP_BUFFER_AHEAD").unwrap_or_default();
+        let m = match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => 2,
+            "report" => 1,
+            "0" | "off" | "false" | "no" | "" => 0,
+            other => {
+                tracing::warn!(value = other, "LARP_BUFFER_AHEAD: 0, report, or 1; off");
+                0
+            }
+        };
+        if m != 0 {
+            tracing::info!(
+                "LARP_BUFFER_AHEAD={}: a write close pre-creates the host copy on a background worker \
+                 (frame cap {} MB / {}, idle cap {} MB)",
+                if m == 2 { "1" } else { "report" },
+                ahead_frame_mb(),
+                ahead_frame_n(),
+                ahead_idle_mb()
+            );
+        }
+        m
+    })
+}
+
+fn ahead_on() -> bool {
+    ahead_mode() != 0
+}
+
+fn ahead_env_u64(var: &str, default: u64) -> u64 {
+    std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+fn ahead_lead_ms() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| ahead_env_u64("LARP_BUFFER_AHEAD_LEAD_MS", 2))
+}
+fn ahead_frame_mb() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| ahead_env_u64("LARP_BUFFER_AHEAD_FRAME_MB", 32))
+}
+fn ahead_frame_n() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| ahead_env_u64("LARP_BUFFER_AHEAD_FRAME_N", 32))
+}
+fn ahead_idle_mb() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| ahead_env_u64("LARP_BUFFER_AHEAD_IDLE_MB", 128))
+}
+
+/// A write close waits this long before the same range is handed again.
+const AHEAD_REHAND_MS: u128 = 2_000;
+/// At most this many asks wait for the worker.
+const AHEAD_MOST_QUEUED: usize = 8_192;
+/// At most this many ranges are noted for the report's lead.
+const AHEAD_MOST_NOTED: usize = 32_768;
+/// A copy held idle this many frames is let out of the idle count.
+const AHEAD_AGE_FRAMES: u64 = 300;
+
+#[derive(Clone, Copy)]
+enum Ahead {
+    Handed,
+    HandedBytes,
+    QueueDrops,
+    Made,
+    MadeBytes,
+    MadeNs,
+    Found,
+    SkippedFrame,
+    SkippedIdle,
+    Used,
+    LetGo,
+    Aged,
+    SlowFetch,
+    SlowFetchNs,
+    Covered,
+}
+const AHEAD_N: usize = Ahead::Covered as usize + 1;
+static AHEAD_STATS: [AtomicU64; AHEAD_N] = [const { AtomicU64::new(0) }; AHEAD_N];
+/// Draws' fetches by lead over the closest handed ask: under 1, 5, 20, 100 ms, else.
+static AHEAD_LEAD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn ahead_add(c: Ahead, n: u64) {
+    AHEAD_STATS[c as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// An ask: the buffer range a write close handed.
+struct AheadAsk {
+    start: u64,
+    end: u64,
+}
+
+static AHEAD_QUEUE: Mutex<VecDeque<AheadAsk>> = Mutex::new(VecDeque::new());
+static AHEAD_WAKE: Condvar = Condvar::new();
+/// The written ranges noted for the report, by start: end and when.
+static AHEAD_NOTED: Mutex<BTreeMap<u64, (u64, Instant)>> = Mutex::new(BTreeMap::new());
+
+/// A copy the worker made, held idle: what the draw's fetch of it takes.
+struct AheadHeld {
+    copy: std::sync::Weak<Shadow>,
+    bytes: u64,
+    frame: u64,
+}
+static AHEAD_HELD: Mutex<Option<HashMap<usize, AheadHeld>>> = Mutex::new(None);
+/// Bytes the copies in [`AHEAD_HELD`] hold.
+static AHEAD_IDLE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// True on the worker while it asks [`lookup`].
+    static AHEAD_ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the ask made and stored a copy.
+    static AHEAD_STORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Hands a closed taken buffer's whole range to the worker.
+fn ahead_written(start: u64, end: u64) {
+    if ahead_mode() == 0 || end <= start {
+        return;
+    }
+    let now = Instant::now();
+    ahead_add(Ahead::Handed, 1);
+    ahead_add(Ahead::HandedBytes, end - start);
+    {
+        let mut noted = AHEAD_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        if noted
+            .get(&start)
+            .is_some_and(|&(n_end, first)| n_end == end && now.saturating_duration_since(first).as_millis() < AHEAD_REHAND_MS)
+        {
+            return;
+        }
+        if noted.len() >= AHEAD_MOST_NOTED {
+            noted.clear();
+        }
+        noted.insert(start, (end, now));
+    }
+    if ahead_mode() != 2 {
+        return;
+    }
+    ahead_start();
+    let mut q = AHEAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= AHEAD_MOST_QUEUED {
+        ahead_add(Ahead::QueueDrops, 1);
+        return;
+    }
+    q.push_back(AheadAsk { start, end });
+    drop(q);
+    AHEAD_WAKE.notify_one();
+}
+
+fn ahead_start() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        if let Err(e) = std::thread::Builder::new().name("larp-shadow-ahead".into()).spawn(ahead_worker) {
+            tracing::warn!(error = %e, "LARP_BUFFER_AHEAD: worker failed to start; copies stay inline");
+        }
+    });
+}
+
+fn ahead_worker() {
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: this thread's own pseudo-handle.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    let (mut frame, mut frame_bytes, mut frame_count) = (0u64, 0u64, 0u64);
+    loop {
+        let ask = {
+            let mut q = AHEAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(ask) = q.pop_front() {
+                    break ask;
+                }
+                q = AHEAD_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let now_frame = crate::frame::current();
+        if now_frame != frame {
+            (frame, frame_bytes, frame_count) = (now_frame, 0, 0);
+        }
+        ahead_age(now_frame);
+        let len = ask.end - ask.start;
+        let frame_cap = ahead_frame_mb() << 20;
+        if frame_bytes.saturating_add(len) > frame_cap || frame_count >= ahead_frame_n() {
+            ahead_add(Ahead::SkippedFrame, 1);
+            continue;
+        }
+        let idle_cap = ahead_idle_mb() << 20;
+        let idle = AHEAD_IDLE.load(Ordering::Relaxed);
+        if idle >= idle_cap {
+            ahead_add(Ahead::SkippedIdle, 1);
+            continue;
+        }
+        let room = frame_cap.saturating_sub(frame_bytes).min(idle_cap - idle);
+        AHEAD_ASKING.with(|c| c.set(true));
+        AHEAD_STORED.with(|c| c.set(false));
+        let began = Instant::now();
+        let copy = lookup(ask.start, len, ask.end, Some(room));
+        let stored = AHEAD_STORED.with(std::cell::Cell::get);
+        AHEAD_ASKING.with(|c| c.set(false));
+        let ns = began.elapsed().as_nanos() as u64;
+        let Some(copy) = copy else { continue };
+        if !stored {
+            ahead_add(Ahead::Found, 1);
+            continue;
+        }
+        ahead_add(Ahead::Made, 1);
+        ahead_add(Ahead::MadeBytes, len);
+        ahead_add(Ahead::MadeNs, ns);
+        frame_bytes = frame_bytes.saturating_add(len);
+        frame_count += 1;
+        AHEAD_IDLE.fetch_add(len, Ordering::Relaxed);
+        AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(
+            Arc::as_ptr(&copy) as usize,
+            AheadHeld { copy: Arc::downgrade(&copy), bytes: len, frame: now_frame },
+        );
+    }
+}
+
+fn ahead_age(frame: u64) {
+    let mut held = AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = held.as_mut() else { return };
+    let idle = AHEAD_IDLE.load(Ordering::Relaxed);
+    map.retain(|_, h| {
+        let gone = h.copy.strong_count() == 0;
+        let old = frame.saturating_sub(h.frame) > AHEAD_AGE_FRAMES;
+        if gone || old {
+            ahead_add(if gone { Ahead::LetGo } else { Ahead::Aged }, 1);
+            AHEAD_IDLE.fetch_sub(h.bytes.min(idle), Ordering::Relaxed);
+            return false;
+        }
+        true
+    });
+}
+
+/// A draw's fetch took `copy`: if the worker made it, it is no longer idle.
+fn ahead_used(copy: usize) {
+    if !ahead_on() || copy == 0 {
+        return;
+    }
+    let mut held = AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = held.as_mut().and_then(|m| m.remove(&copy)) {
+        ahead_add(Ahead::Used, 1);
+        AHEAD_IDLE.fetch_sub(h.bytes.min(AHEAD_IDLE.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+}
+
+/// Report of a draw's fetch: its time, and how far ahead of it the write close was.
+fn ahead_fetched(began: Instant, address: u64, copy: usize) {
+    let ns = began.elapsed().as_nanos() as u64;
+    ahead_used(copy);
+    if ns < 1_000_000 {
+        return;
+    }
+    ahead_add(Ahead::SlowFetch, 1);
+    ahead_add(Ahead::SlowFetchNs, ns);
+    let hit = AHEAD_NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=address)
+        .next_back()
+        .map(|(&start, &(end, first))| (start, end, first));
+    let Some((_, end, first)) = hit else { return };
+    if end <= address {
+        return;
+    }
+    let lead = began.saturating_duration_since(first).as_secs_f64() * 1e3;
+    let bucket = match lead {
+        l if l < 1.0 => 1,
+        l if l < 5.0 => 2,
+        l if l < 20.0 => 3,
+        l if l < 100.0 => 4,
+        _ => 5,
+    };
+    AHEAD_LEAD[bucket].fetch_add(1, Ordering::Relaxed);
+    if lead >= ahead_lead_ms() as f64 {
+        ahead_add(Ahead::Covered, 1);
+    }
+}
+
+/// The `LARP_BUFFER_AHEAD` line with the frame line, when in use (diagnostics builds).
+#[cfg(feature = "diagnostics")]
+fn ahead_report(frames: f64) {
+    if ahead_mode() == 0 || frames <= 0.0 {
+        return;
+    }
+    let s: [u64; AHEAD_N] = std::array::from_fn(|i| AHEAD_STATS[i].swap(0, Ordering::Relaxed));
+    let lead: [u64; 6] = std::array::from_fn(|i| AHEAD_LEAD[i].swap(0, Ordering::Relaxed));
+    let per = |v: u64| v as f64 / frames;
+    let ms = |v: u64| v as f64 / 1e6 / frames;
+    tracing::debug!(
+        "buffer ahead (LARP_BUFFER_AHEAD), a frame over {frames:.0} frames: {:.0} ranges handed ({:.1} MB), \
+         {:.0} copies made ({:.1} MB, {:.3} ms) and {:.0} found made; {:.0} taken from idle by the draw, \
+         {} let go, {} aged; skipped {} by the frame cap, {} by the idle cap, {} dropped full; \
+         {:.0} slow fetches ({:.3} ms), {} of them covered (lead over the write close: {} under 1 ms, \
+         {} 1-5, {} 5-20, {} 20-100, {} over 100)",
+        per(s[Ahead::Handed as usize]),
+        per(s[Ahead::HandedBytes as usize]) / 1e6,
+        per(s[Ahead::Made as usize]),
+        per(s[Ahead::MadeBytes as usize]) / 1e6,
+        ms(s[Ahead::MadeNs as usize]),
+        per(s[Ahead::Found as usize]),
+        per(s[Ahead::Used as usize]),
+        s[Ahead::LetGo as usize],
+        s[Ahead::Aged as usize],
+        s[Ahead::SkippedFrame as usize],
+        s[Ahead::SkippedIdle as usize],
+        s[Ahead::QueueDrops as usize],
+        per(s[Ahead::SlowFetch as usize]),
+        ms(s[Ahead::SlowFetchNs as usize]),
+        s[Ahead::Covered as usize],
+        lead[1],
+        lead[2],
+        lead[3],
+        lead[4],
+        lead[5],
+    );
 }
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
@@ -4346,6 +4681,10 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             Some(shadow) if shadow.taken => shadow.clone(),
             _ => {
                 entry.upload = true;
+                let end = entry.end;
+                // No copy yet: hand the range to the ahead worker before the
+                // draw asks for it (queue lock only, no lock of the table).
+                ahead_written(start, end);
                 return Some(false);
             }
         }
@@ -4772,7 +5111,7 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(|s| (s, address, address.saturating_add(1), end))
+    lookup(address, len, end, None).map(|s| (s, address, address.saturating_add(1), end))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -4805,7 +5144,12 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    let began = ahead_on().then(Instant::now);
+    let answer = lookup(address, len, end, None);
+    if let Some(began) = began {
+        ahead_fetched(began, address, answer.as_ref().map_or(0, |c| Arc::as_ptr(c) as usize));
+    }
+    answer.map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5206,7 +5550,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, room: Option<u64>) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5218,9 +5562,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                // Ahead of a draw: never open a loose window from the worker.
+                return if room.is_some() { None } else { missed(map, address, end, len) };
             };
             let entry = &map[&key];
+            if let Some(room) = room
+                && ((entry.end - key.0).next_multiple_of(1 << 16) > room
+                    || entry.object.as_ref().is_some_and(|o| o.lock_open()))
+            {
+                return None;
+            }
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
@@ -5273,6 +5624,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             (key, Seen::of(entry), plan)
         };
+        // Ahead of a draw: never initialize the fed heap from the worker.
+        if room.is_some() && matches!(&plan, Plan::Fed(..)) {
+            return None;
+        }
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let copy = match plan {
@@ -5346,6 +5701,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
             entry.shadow = Some(copy.clone());
+            if AHEAD_ASKING.with(std::cell::Cell::get) {
+                AHEAD_STORED.with(|c| c.set(true));
+            }
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
@@ -6890,5 +7248,47 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    /// The host copy the table has for the buffer starting at `start`, if any.
+    fn copy_at(start: u64) -> Option<Arc<Shadow>> {
+        buffers()
+            .range((start, 0)..=(start, usize::MAX))
+            .find_map(|(_, e)| e.shadow.clone())
+    }
+
+    /// A write close on a taken buffer leaves its host copy made, so the
+    /// draw's first fetch finds it instead of making it (`LARP_BUFFER_AHEAD`).
+    #[test]
+    fn a_write_close_makes_the_copy_ahead_of_the_draw() {
+        // The switch is read once, by `ahead_mode`; this is the only test in
+        // the binary that turns it on.
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("LARP_BUFFER_AHEAD", "1") };
+
+        const SIZE: usize = 64 << 10;
+        let guest = vec![0u8; SIZE];
+        let address = guest.as_ptr() as u64;
+        crate::regions::reserved(address as usize, SIZE, 0x2000, 0x183, 0x22004, false);
+        crate::wcheap::creating(0x80, 0x10, true, false);
+        register(1, address, SIZE as u64);
+        crate::wcheap::create_ended(true);
+
+        assert!(copy_at(address).is_none(), "a copy exists before anything asked");
+        let closed = taken_written(address);
+        assert_eq!(closed, Some(false), "the close has no copy yet to upload to");
+
+        let began = std::time::Instant::now();
+        while copy_at(address).is_none() && began.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let copy = copy_at(address);
+        crate::wcheap::released(address as usize, 2);
+        assert!(copy.is_some(), "the write close left no host copy ahead of the draw");
     }
 }
