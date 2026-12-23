@@ -51,6 +51,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+use crate::host::root_promote::{BindingRange, PendingWriteRanges, PromotedBindingCache};
 use crate::host::{HostList, host};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
@@ -169,6 +170,10 @@ pub(crate) struct Shadow {
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
+    /// The promoted bindings cached of this copy and the pending writes of its
+    /// bytes, made on first use while `LARP_ROOT_BINDING_PROMOTION` is on
+    /// ([`PromotionState`]).
+    promote: Mutex<Option<Box<PromotionState>>>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1547,6 +1552,11 @@ pub(crate) fn take_snapshots() {
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
         }
     });
+    // The snapshots just taken replace the bytes a promoted binding may have
+    // been built from.
+    if crate::host::root_promote::root_binding_promotion_enabled() {
+        snapshot_moved();
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -2359,6 +2369,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
+            promote: Mutex::new(None),
         }
     }
 
@@ -3760,6 +3771,9 @@ impl Shadow {
             return;
         }
         mark_card_dirty(&card.dirty, &card.has_dirty, &CARD_ANY_DIRTY, from, to);
+        // The card's side takes these bytes before the next submission: a
+        // promoted binding cached over them may not be published again.
+        self.promotion_write(from as u64, (to - from) as u64);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -3784,10 +3798,18 @@ impl Shadow {
             return false;
         }
         *before = make(card.size);
-        if before.is_some() {
+        let made = before.is_some();
+        if made {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
-        before.is_some()
+        drop(before);
+        if made && crate::host::root_promote::root_binding_promotion_enabled() {
+            // A new snapshot of the card's side: bindings built from the old
+            // one may not be published again.
+            snapshot_moved();
+            self.promoted(|s| s.stale(snapshot_generation()));
+        }
+        made
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -6295,6 +6317,224 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+// ---------------------------------------------------------------------------
+// Promotion invalidation inputs (LARP_ROOT_BINDING_PROMOTION)
+// ---------------------------------------------------------------------------
+
+/// The generation of the copies' snapshots. It moves whenever bytes a cached
+/// promoted binding was built from may change without a pending write the
+/// tracker saw: a submission's snapshots taken ([`take_snapshots`]), or a card
+/// copy's "before" twin made ([`Shadow::card_make_before`]). A binding recorded
+/// at an older generation is refused ([`PromotionState::usable`]).
+static SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The snapshot generation now, for a promoted binding's record or check.
+pub(crate) fn snapshot_generation() -> u64 {
+    SNAPSHOT_GENERATION.load(Ordering::Acquire)
+}
+
+/// Moves the snapshot generation: the bytes a promoted binding may have been
+/// built from were replaced.
+fn snapshot_moved() {
+    SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The promoted bindings cached of one host copy, and the pending writes of its
+/// bytes: a cached GPU address is usable only while no write recorded after it
+/// overlaps its range, its snapshot generation is current and no sync advanced
+/// the epoch (`PromotedBindingCache::usable`).
+///
+/// The copy's own number is the resource of every range ([`Shadow::id`]), so a
+/// write of one copy never invalidates a binding of another.
+struct PromotionState {
+    pending: PendingWriteRanges,
+    cache: PromotedBindingCache,
+}
+
+impl PromotionState {
+    fn new() -> Self {
+        Self {
+            pending: PendingWriteRanges::new(),
+            cache: PromotedBindingCache::new(),
+        }
+    }
+
+    /// Caches `gpu_address` of binding `key` over `[offset, offset + size)` of
+    /// `resource`, built from the snapshot at `generation`.
+    fn record(&mut self, key: u32, resource: u64, offset: u64, size: u64, generation: u64, gpu_address: u64) {
+        self.cache.record(
+            key,
+            BindingRange {
+                resource,
+                offset,
+                size,
+            },
+            &self.pending,
+            generation,
+            gpu_address,
+        );
+    }
+
+    /// Whether binding `key`'s cached address may still be published at
+    /// snapshot `generation`.
+    fn usable(&mut self, key: u32, generation: u64) -> bool {
+        self.cache.usable(key, &self.pending, generation)
+    }
+
+    /// `[offset, offset + size)` of `resource` was written: notes the write,
+    /// and drops every cached binding it covers.
+    fn wrote(&mut self, resource: u64, offset: u64, size: u64) {
+        self.pending.note_write(resource, offset, size);
+        self.cache.invalidate_overlapping(resource, offset, size);
+    }
+
+    /// A sync covering `[offset, offset + size)` of `resource` was recorded:
+    /// the covered bytes are current, and a binding recorded before it is not
+    /// revalidated by it (the tracker's epoch moves).
+    fn synced(&mut self, resource: u64, offset: u64, size: u64) {
+        self.pending.note_sync(resource, offset, size);
+    }
+
+    /// Drops every binding built before snapshot generation `current`, and
+    /// answers how many.
+    fn stale(&mut self, current: u64) -> u32 {
+        self.cache.invalidate_stale(current)
+    }
+
+    fn lookup(&self, key: u32) -> Option<u64> {
+        self.cache.lookup(key)
+    }
+
+    fn forget(&mut self, key: u32) {
+        self.cache.forget(key);
+    }
+
+    fn count(&self) -> usize {
+        self.cache.count()
+    }
+}
+
+impl Shadow {
+    /// Runs `f` on this copy's [`PromotionState`], made on first use, while
+    /// `LARP_ROOT_BINDING_PROMOTION` is on; `None` (and no lock, no memory)
+    /// when it is off.
+    fn promoted<R>(&self, f: impl FnOnce(&mut PromotionState) -> R) -> Option<R> {
+        if !crate::host::root_promote::root_binding_promotion_enabled() {
+            return None;
+        }
+        let mut slot = self.promote.lock().unwrap_or_else(|e| e.into_inner());
+        let state = slot.get_or_insert_with(|| Box::new(PromotionState::new()));
+        Some(f(state))
+    }
+
+    /// `[offset, offset + size)` of this copy was written: notes the write
+    /// and drops every cached binding it covers. Also the entry point for a
+    /// shader write the submission declares (`host.rs`).
+    pub(crate) fn promotion_write(&self, offset: u64, size: u64) {
+        self.promoted(|s| s.wrote(self.id, offset, size));
+    }
+
+    /// Caches the GPU address of promoted binding `key` over `[offset, offset +
+    /// size)` of this copy; entries built before the snapshot generation now
+    /// are dropped first. Nothing happens when promotion is off.
+    ///
+    /// `key` must name the same range for every caller that uses the copy: it
+    /// is the cache's identity, so a per-list key must carry the list's own
+    /// number too.
+    #[allow(dead_code)] // the bind path's call is a separate hunk (`draw.rs`)
+    pub(crate) fn promotion_record(&self, key: u32, offset: u64, size: u64, gpu_address: u64) {
+        let generation = snapshot_generation();
+        self.promoted(|s| {
+            s.stale(generation);
+            s.record(key, self.id, offset, size, generation, gpu_address);
+        });
+    }
+
+    /// Whether promoted binding `key`'s cached GPU address may still be
+    /// published: false when promotion is off, nothing was cached for it, a
+    /// write recorded after it overlaps its range, its snapshot generation
+    /// moved or a sync advanced the epoch.
+    #[allow(dead_code)] // the bind path's call is a separate hunk (`draw.rs`)
+    pub(crate) fn promotion_usable(&self, key: u32) -> bool {
+        let generation = snapshot_generation();
+        self.promoted(|s| s.usable(key, generation)).unwrap_or(false)
+    }
+
+    /// The GPU address cached for promoted binding `key`, when it is usable.
+    #[allow(dead_code)] // the bind path's call is a separate hunk (`draw.rs`)
+    pub(crate) fn promotion_address(&self, key: u32) -> Option<u64> {
+        let generation = snapshot_generation();
+        self.promoted(|s| if s.usable(key, generation) { s.lookup(key) } else { None })
+            .flatten()
+    }
+
+    /// Forgets promoted binding `key`.
+    #[allow(dead_code)] // the bind path's call is a separate hunk (`draw.rs`)
+    pub(crate) fn promotion_forget(&self, key: u32) {
+        self.promoted(|s| s.forget(key));
+    }
+
+    /// A sync covering `[offset, offset + size)` of this copy was recorded: its
+    /// bytes are current.
+    #[allow(dead_code)] // the sync's call is a separate hunk (`host.rs`)
+    pub(crate) fn promotion_sync(&self, offset: u64, size: u64) {
+        self.promoted(|s| s.synced(self.id, offset, size));
+    }
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_write_drops_every_promoted_binding_it_covers() {
+        let mut s = PromotionState::new();
+        s.record(1, 7, 0x100, 0x100, 0, 0xdead_0000);
+        s.record(2, 7, 0x400, 0x100, 0, 0xbeef_0000);
+        assert_eq!(s.count(), 2);
+        // The card's side takes [0x180, 0x190): only the first is over it.
+        s.wrote(7, 0x180, 0x10);
+        assert_eq!(s.count(), 1, "the covered binding is dropped at the write");
+        assert!(!s.usable(1, 0), "and is refused");
+        assert!(s.usable(2, 0), "the other range is not covered");
+    }
+
+    #[test]
+    fn a_write_to_another_resource_leaves_a_binding_usable() {
+        let mut s = PromotionState::new();
+        s.record(1, 7, 0x100, 0x100, 0, 0xdead_0000);
+        s.wrote(8, 0x100, 0x100);
+        assert_eq!(s.count(), 1);
+        assert!(s.usable(1, 0));
+    }
+
+    #[test]
+    fn a_snapshot_taken_after_a_binding_drops_it() {
+        let mut s = PromotionState::new();
+        s.record(1, 7, 0, 16, 41, 0x10);
+        assert!(s.usable(1, 41));
+        assert_eq!(s.stale(42), 1);
+        assert!(!s.usable(1, 42));
+    }
+
+    #[test]
+    fn a_snapshot_moves_the_generation() {
+        let before = snapshot_generation();
+        snapshot_moved();
+        assert!(snapshot_generation() > before);
+    }
+
+    #[test]
+    fn a_sync_that_drops_a_write_advances_the_epoch_and_refuses_the_binding() {
+        let mut s = PromotionState::new();
+        s.wrote(7, 0x100, 0x100);
+        s.record(1, 7, 0x100, 0x100, 0, 0xdead_0000);
+        assert!(s.usable(1, 0));
+        s.synced(7, 0x100, 0x100);
+        assert!(!s.usable(1, 0), "a sync cannot revalidate an older binding");
+    }
 }
 
 /// Lock-free `card_dirty` fast path and its acquire/release protocol,
