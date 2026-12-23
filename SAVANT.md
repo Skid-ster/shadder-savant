@@ -118,6 +118,21 @@ only to our engine.
 | `8fc888c` | internal SSA/type verifier (`emit/bitcode/verify.rs`, 708 lines): `Module::verify` checks ranges, unique placement, dominance, phi placement/preds/edge availability and per-opcode types, adapted to our model (no `Half`/`Vector` arms, no `nuw`/`nsw`, no `FpTrunc`/`FpExt`) | wired at `bitcode.rs:14`, `lib.rs:59`, `opt.rs:773`, `shader.rs:1219,1222`, **behind `LARP_VERIFY` (default off)**; red: `E0599` no method `verify`; green: 26/26 verifier tests, lib 223 passed, conformance 3 passed with `LARP_VERIFY=1` on real shaders, no panic - a correctness net, not a runtime change |
 | `70fbe74` | ownerless views get a second chance: `asked_again: Vec<u64>` on `Views` (`descriptor.rs:545-549`, init `:564`), `entry_kept` (`:913`) sets the bit on an ownerless hit, `keep_ownerless` (`:955`) makes room by popping the front and requeuing it when its generation is current and its bit is set (clearing the bit, else freeing it), so each entry is passed over at most once per ask | red: assertion failed `views.index.contains_key(&a)` (`descriptor.rs:2197`); green: descriptor 34 passed, 2 ignored; **capacity unchanged** - ours stays 2^20; upstream's 2^21 with `LARP_OWNERLESS_VIEWS` is proposed in the report, not changed here |
 | `e9882eb` | out-of-process minidump (`crash_dump.rs`, port of larpcity `6cc38b1`'s 2558-line module with a local Wine probe): prepared at log setup, written from `report_unhandled`; hidden `CrashDump` subcommand intercepted in `apps/larp/src/main.rs` before logging/allocator/D3D12; two `windows-sys` features, no new crates | red: the MDMP-writer test failed against a stub; green: larp-loader 74 passed (the first run had one flake that did not reproduce), including a deliberate-crash child leaving a `0xC0000005` MDMP dump; the hidden subcommand smoke test prints only `no pid=` and exits 87, proving interception; **small dumps only** - `MiniDumpWithFullMemory` is never used at this disk size; the out-of-process helper path rests on upstream's two green tests, and a real game crash has not produced a dump yet |
+| `17a0043` | queue: join held submissions behind met waits (`queue.rs`) | `LARP_JOIN_HELD` default **OFF**; only the late path joins |
+| `be93e44` | shadow: pre-create a taken buffer's host copy ahead of the draw (`shadow.rs`) | `LARP_BUFFER_AHEAD` default **OFF**; ported from larp-more-better + tequila (no `bufahead.rs` in Darner) |
+| `abcf0cb` | aside: handoff seam and wait accounting for the heap pass beside a list (`aside.rs`, `draw.rs`) | `LARP_HEAP_PASS_ASIDE` default **OFF**; the pass is **not moved** - boundary is the private `HostList` splice, worker device work and heap lifetime |
+| `f5f0f6b` | host: the present queue and the once-a-second sweep off the submit thread (`present_queue.rs`, `host/sweepthread.rs`; present_queue was rescued uncommitted work HEAD never had) | `LARP_PRESENT_QUEUE` / `LARP_SWEEP_OFF_THREAD` both default **OFF** |
+| `ae4fe73` | list: declare the `v2_bind` module | no behaviour |
+| `ca40cd5` | loader TLS remainder: rewrite log, dirty-page commit with rollback, keep-index planning (`tls.rs`) | `LARP_TLS_ELIDE` / `LARP_TLS_KEEP_INDEX` default **OFF**; loader 99 passed / 1 ignored |
+| `494daa5` | mips level-set recovery: `level_delta`, `read_levels`, `missing_pieces`, `record_pieces` (`mips.rs:825-872`) - a mip's level set rebuilt from the pieces that landed | always on, **no switch**; `pressure_need` skipped (no upstream symbol - nearest is `kept_deficit`); larp-gpu 785 / 0 / 22 |
+| `b379433` | list: recycle in batches - one `SPARE_STATES` + one IDLE lock per pool per call, thread-local scratch | **unconditional**, behaviour-preserving (same items/limits/counters); no switch |
+| `d9ec9d7` | descriptor `v2_fast` slot pool + change ring (`v2_fast.rs`: `AtomicSlotPool`, `AtomicChangeRing`; host/stage wiring) | `LARP_V2_DESC_FAST` default **OFF** (upstream on); 8 MiB ring, lazily |
+| `d7d3654` | xmem: reserve physical sections and commit pages as the views map (`xmem.rs`) | `LARP_XMEM_LAZY_COMMIT` default **OFF** here (upstream on) - `=1` enables |
+| `237ccd5` | larp-hle: read XVD/XVC containers and decrypt content pages (AES-128-CBC 4 KiB pages, SHA-256 block tree; hand-written AES/SHA, NIST/FIPS vectors) | no switch; new `modules/xvd.rs`; 14/14 tests |
+| `41712a0` | PIX3 event markers around each command list (`pix3.rs` encoder + `Sink`, nesting `Scope`; `host.rs` open/end) | `LARP_PIX3` default **OFF** (only `1` turns it on); larp-gpu 797 / 22 |
+| `e1da8bc` | GDK slots: XGameSave 6/6, XUser 11/11, XPackage 10/18 (the 8 above `0xd0` stay logged `E_NOTIMPL`) | no switch; larp-hle 329 / 0 / 2 |
+| `60204ab` | DStorage console destinations: physical page targets, swizzled BC placement via `larp_formats::texture`, 1:1 GDeflate 32-lane tile decoder (`modules/dstorage.rs:1218-1230`) | no switch; replaces the `E_NOTIMPL` block |
+| `6201287` | guest CPU topology presented to the title (`kernel.rs`): the console's shape instead of the host's | `LARP_GUEST_CPU_TOPOLOGY` unset = host answers unchanged; `console`/`auto`/`default` = 7 cores SMT, `smt-off`, `<cores>c<threads>t`, `off`/`host` |
 
 ## Upstream adoption (larp-more-better v0.8.1)
 
@@ -218,9 +233,9 @@ moved both ways and stay inside the run-to-run spread.
   reclaimed to **~16.8 GB** (`savant-log.md:352` - cargo registry+git, pip cache, stale audit
   dirs, `target\debug\incremental` 7.9 GB, compiled deps kept), then to **18.6 GB** by the
   approved cleanup on 2026-12-23 - `target` and the capture removed, **every shader cache kept by
-  request** (`savant-log.md:398`, `:407`) - and now reads **~9.6 GB free** (`Get-Volume` this
-  tick: 9,562,877,952 B remaining of 510,945,914,880): the five builds after the cleanup consumed
-  it again. The pagefile is fixed at 16 GB, so free disk directly caps commit headroom
+  request** (`savant-log.md:398`, `:407`), then **~9.6 GB** after the five builds (`Get-Volume`:
+  9,562,877,952 B) - and now reads **~6.4 GB free** (`Get-Volume` this tick: 6,352,564,224 B
+  remaining of 510,945,914,880): the wave-1 and blackwall builds consumed it again. The pagefile is fixed at 16 GB, so free disk directly caps commit headroom
   (`angle-disk-pressure.md:8`, `:26-34`). Disk-full is a proven failure cause, not a flake:
   `pipeline::created` failed 10/10 with `Os error 112 StorageFull` at 0 GB and passed 0/10 after
   reclaim (`shadder-ledger.md:242-246`); failed legs also collapsed to ~29 MB free, and
