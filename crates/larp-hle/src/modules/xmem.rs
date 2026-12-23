@@ -32,27 +32,38 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod small;
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
-/// The layout of every live `XMemAllocDefault` block, by the user pointer
-/// handed out: the trusted record a free is checked against (the header
-/// below the pointer is the title's to corrupt and proves nothing).
-static REGISTRY: LazyLock<Mutex<HashMap<usize, Layout>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// What the registry knows of a live `XMemAllocDefault` block: a host-heap
+/// allocation's layout, or the class and cell-carved start of a small block
+/// ([`small`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Heap(Layout),
+    Small { class: u32, block: usize },
+}
 
-/// Records `user`'s layout in `registry`, reserving room for the entry
+/// Every live `XMemAllocDefault` block, by the user pointer handed out: the
+/// trusted record a free is checked against (the header below the pointer is
+/// the title's to corrupt and proves nothing).
+static REGISTRY: LazyLock<Mutex<HashMap<usize, Block>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records `user`'s block in `registry`, reserving room for the entry
 /// first, under the same lock acquisition: `false` (nothing recorded) when
 /// the reserve fails. Reserving fallibly matters because this runs inside
 /// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
 /// `insert` that had to grow the map under memory pressure would abort
 /// across that boundary instead of letting the caller return null.
 fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+    registry: &Mutex<HashMap<usize, Block>>,
     user: usize,
-    layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    block: Block,
+    reserve: impl FnOnce(&mut HashMap<usize, Block>) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -60,7 +71,7 @@ fn register_block(
     }
     // Cannot allocate: the reserve above made room for this entry while
     // holding this same lock.
-    registry.insert(user, layout);
+    registry.insert(user, block);
     true
 }
 
@@ -138,12 +149,25 @@ fn cushion_on() -> bool {
     *ON.get_or_init(|| {
         std::env::var("LARP_LOW4G_CUSHION")
             .ok()
-            .is_some_and(|value| cushion_switch_is_on(&value))
+            .is_some_and(|value| switch_is_on(&value))
     })
 }
 
-/// Whether a switch value turns the cushion on (see [`cushion_on`]).
-fn cushion_switch_is_on(value: &str) -> bool {
+/// Whether the small-block pool serves `XMemAllocDefault`:
+/// `LARP_XMEM_SMALL_POOL` is `1`, `on` or `true` (any case). Off by default
+/// in this tree until an in-game run proves it, like `LARP_LOW4G_CUSHION`.
+fn small_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_XMEM_SMALL_POOL")
+            .ok()
+            .is_some_and(|value| switch_is_on(&value))
+    })
+}
+
+/// Whether a switch value turns its feature on (see [`cushion_on`] and
+/// [`small_pool_on`]).
+fn switch_is_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
 }
 
@@ -503,6 +527,112 @@ fn hooks() -> [usize; 2] {
     unsafe { (at as *const [usize; 2]).read() }
 }
 
+/// The small-block pool, shared by every small allocation: host memory has no
+/// write-combined variant here, so one pool (upstream keeps one per cache type,
+/// `pengvin-hle/src/modules/xmem.rs:494`).
+static SMALL: Mutex<small::Pool> = Mutex::new(small::Pool::new());
+
+fn small_pool() -> MutexGuard<'static, small::Pool> {
+    SMALL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One cell of the small pool's backing, `small::CELL` bytes aligned to it (a
+/// block is aligned to its own class size), committed whole: a small block is
+/// written as soon as it is handed out.
+fn allocate_cell() -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: std::ptr::null_mut(),
+        Alignment: small::CELL,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: address space of our own; `requirements` outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            small::CELL,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    };
+    (!at.is_null()).then_some(at as usize)
+}
+
+/// Gives a cell back: the pool returns only one with no live block in it.
+fn release_cell(cell: usize) {
+    // SAFETY: a reservation of ours, taken whole.
+    unsafe { VirtualFree(cell as *mut c_void, 0, MEM_RELEASE) };
+}
+
+/// A small block for `size` from the pool, registered: `None` when the
+/// allocation fits no class or no cell can be had, so the heap path serves it.
+fn alloc_small(size: usize, attributes: u64) -> Option<*mut c_void> {
+    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+    let total = size.checked_add(align)?;
+    let class = small::class(size, total)?;
+    let (block, before, after) = {
+        let mut pool = small_pool();
+        let before = pool.stats();
+        let block = pool.take(class, allocate_cell)?;
+        (block, before, pool.stats())
+    };
+    tell_small_pool("alloc", before, after);
+    // A class is aligned to its own size, which is at least `align`.
+    let user = block + align;
+    let recorded =
+        register_block(&REGISTRY, user, Block::Small { class, block }, |registry| registry.try_reserve(1));
+    if !recorded {
+        return_small(class, block);
+        return None;
+    }
+    Some(user as *mut c_void)
+}
+
+/// Gives a small block back, releasing a cell the pool no longer needs.
+fn return_small(class: u32, block: usize) {
+    let (emptied, before, after) = {
+        let mut pool = small_pool();
+        let before = pool.stats();
+        let emptied = pool.give(class, block);
+        (emptied, before, pool.stats())
+    };
+    tell_small_pool("free", before, after);
+    match emptied {
+        Ok(Some(cell)) => release_cell(cell),
+        Ok(None) => {}
+        Err(small::NotOut) => tracing::error!(
+            block = format_args!("{block:#x}"),
+            class,
+            "xmem: a small block the registry named is not out"
+        ),
+    }
+}
+
+/// One line with the pool's counters, when a cell was taken or given back
+/// (`before` and `after` bracket the call that changed them).
+fn tell_small_pool(when: &str, before: small::Stats, after: small::Stats) {
+    if before.cells_taken == after.cells_taken && before.cells_returned == after.cells_returned {
+        return;
+    }
+    tracing::debug!(
+        when,
+        allocs = after.allocs,
+        frees = after.frees,
+        live = after.live,
+        peak_live = after.peak_live,
+        cells_taken = after.cells_taken,
+        cells_returned = after.cells_returned,
+        cells_live = after.cells_live,
+        cells_peak = after.cells_peak,
+        "xmem small blocks"
+    );
+}
+
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
@@ -539,8 +669,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    // Small blocks share cells; off until an in-game run proves it.
+    if small_pool_on()
+        && let Some(block) = alloc_small(size, attributes)
+    {
+        return block;
+    }
     alloc_default(size, attributes, |user, layout| {
-        register_block(&REGISTRY, user, layout, |registry| registry.try_reserve(1))
+        register_block(&REGISTRY, user, Block::Heap(layout), |registry| registry.try_reserve(1))
     })
 }
 
@@ -594,14 +730,16 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     // A plausible but altered header could select the wrong base. Only
-    // the exact pointer registered at allocation can claim the layout.
-    let layout = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
-    let Some(layout) = layout else {
-        tracing::warn!("xmem: ignoring free of unknown block {address:p}");
-        return;
-    };
-    // SAFETY: removing the live entry claims this allocation exactly once.
-    unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
+    // the exact pointer registered at allocation can claim the block.
+    let block = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
+    match block {
+        Some(Block::Heap(layout)) => {
+            // SAFETY: removing the live entry claims this allocation exactly once.
+            unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
+        }
+        Some(Block::Small { class, block }) => return_small(class, block),
+        None => tracing::warn!("xmem: ignoring free of unknown block {address:p}"),
+    }
 }
 
 /// A retail console has no tools memory.
@@ -2043,18 +2181,59 @@ mod default_allocator_tests {
     fn a_failed_registry_reserve_records_nothing() {
         let registry = Mutex::new(HashMap::new());
         let layout = layout(1000, 0).expect("a plain block's layout");
-        let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
+        let block = Block::Heap(layout);
+        let failed = register_block(&registry, 42, block, |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");
         assert!(registry.lock().unwrap().is_empty(), "nothing is recorded on failure");
-        let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
+        let recorded = register_block(&registry, 42, block, |map| map.try_reserve(1));
         assert!(recorded);
-        assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+        assert_eq!(registry.lock().unwrap().get(&42), Some(&block));
     }
 
     #[test]
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+
+    /// Small blocks share one cell, and the registry returns each to the pool
+    /// exactly once: a second free is not given back twice.
+    #[test]
+    fn small_blocks_share_a_cell_and_free_once_through_the_registry() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let a = alloc_small(16, 0).expect("a small block");
+        let b = alloc_small(16, 0).expect("a small block");
+        assert_ne!(a, b);
+        let cell = |p: *mut c_void| (p as usize) & !(small::CELL - 1);
+        assert_eq!(cell(a), cell(b), "two small blocks share a cell");
+        assert!(matches!(
+            REGISTRY.lock().unwrap().get(&(a as usize)),
+            Some(Block::Small { .. })
+        ));
+        XMemFreeDefault(a, 0);
+        XMemFreeDefault(b, 0);
+        assert!(!REGISTRY.lock().unwrap().contains_key(&(a as usize)));
+        let live = small_pool().stats().live;
+        XMemFreeDefault(a, 0);
+        assert_eq!(small_pool().stats().live, live, "a second free changes nothing");
+    }
+
+    /// The pool serves only blocks under a page: a page-sized allocation
+    /// takes the heap path.
+    #[test]
+    fn a_page_sized_allocation_is_no_small_block() {
+        assert!(alloc_small(PAGE, 0).is_none());
+    }
+
+    /// A small block is aligned to what the title asks for: the class is
+    /// aligned to its own size, which is at least the alignment.
+    #[test]
+    fn a_small_block_is_aligned_to_what_the_title_asks() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let align = 1usize << 16;
+        let block = alloc_small(100, 16u64 << ALIGNMENT_SHIFT).expect("a small block");
+        assert_eq!(block as usize % align, 0);
+        XMemFreeDefault(block, 0);
     }
 }
 
@@ -2123,10 +2302,10 @@ mod low4g_cushion_tests {
         assert_eq!(CUSHION_LIMIT, 1 << 32);
         assert_eq!(CUSHION_LOWEST, 0x1_0000);
         for off in ["", "0", "off", "false", "OFF", "FALSE", "no"] {
-            assert!(!cushion_switch_is_on(off), "{off:?}");
+            assert!(!switch_is_on(off), "{off:?}");
         }
         for on in ["1", "on", "true", " ON ", "True"] {
-            assert!(cushion_switch_is_on(on), "{on:?}");
+            assert!(switch_is_on(on), "{on:?}");
         }
     }
 
