@@ -275,13 +275,12 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+/// A thing kept idle for another use, and the bytes it keeps.
+struct Idle<T>(T, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
-unsafe impl Send for Idle {}
+unsafe impl Send for Idle<crate::host::HostList> {}
 
 /// Host lists that have run, given back (`crate::host::HostList::release`:
 /// closed, holding no allocator): the host side of a list a queue held, or
@@ -293,7 +292,7 @@ unsafe impl Send for Idle {}
 /// graphics kernel's time to free them). Kept by type, graphics then
 /// compute (`HostList::compute`): a list is only ever given to a title list
 /// of its own type, which is its queue's.
-static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
+static IDLE: std::sync::Mutex<([Vec<Idle<crate::host::HostList>>; 2], u64)> =
     std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
 // Skip releasing a list for the pool when its list count is already full.
 // Insertion still checks both limits with IDLE locked.
@@ -371,17 +370,50 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
-/// [`spare_list`].
+/// [`spare_list`]. The states and the lists are gathered first and given
+/// back under one lock each, not one lock per list: a frame gives back a
+/// hundred.
+thread_local! {
+    static RECYCLE_SCRATCH: std::cell::Cell<(
+        Vec<crate::draw::State>,
+        Vec<(crate::host::HostList, u64, usize)>,
+    )> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+/// Gives `items` (a thing, the bytes it keeps, and its pool: 0 graphics, 1
+/// compute) to the pools of `idle` in order, while they hold fewer than
+/// `most.0` things and `most.1` bytes between them; returns the things that
+/// did not fit, in order, to drop.
+fn disperse<T>(
+    idle: &mut ([Vec<Idle<T>>; 2], u64),
+    items: impl IntoIterator<Item = (T, u64, usize)>,
+    most: (usize, u64),
+) -> Vec<T> {
+    let mut kept = idle.0[0].len() + idle.0[1].len();
+    let mut over = Vec::new();
+    for (thing, bytes, pool) in items {
+        if kept < most.0 && idle.1 + bytes <= most.1 {
+            idle.0[pool].push(Idle(thing, bytes));
+            idle.1 += bytes;
+            kept += 1;
+        } else {
+            over.push(thing);
+        }
+    }
+    over
+}
+
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let (mut states, mut to_idle) =
+        RECYCLE_SCRATCH.try_with(|scratch| scratch.take()).unwrap_or_default();
+    states.clear();
+    to_idle.clear();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
-            }
+            states.push(state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -399,18 +431,40 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = idle.0[0].len() + idle.0[1].len();
-        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0[pool].push(Idle(host, bytes));
-            idle.1 += bytes;
-            if kept + 1 == IDLE_MOST.0 {
+        to_idle.push((host, bytes, pool));
+    }
+    if !states.is_empty() {
+        let mut drain = states.drain(..);
+        {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            while spare.len() < SPARE_STATES_MOST {
+                let Some(state) = drain.next() else {
+                    break;
+                };
+                spare.push(state);
+            }
+        }
+        drop(drain);
+    }
+    if !to_idle.is_empty() {
+        let over = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let over = disperse(&mut idle, to_idle.drain(..), IDLE_MOST);
+            if idle.0[0].len() + idle.0[1].len() >= IDLE_MOST.0 {
                 IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
             }
-        } else {
-            #[cfg(feature = "diagnostics")]
+            over
+        };
+        #[cfg(feature = "diagnostics")]
+        for _ in &over {
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
         }
+        drop(over);
+    }
+    crate::host::Reuse::reuse(&mut states);
+    crate::host::Reuse::reuse(&mut to_idle);
+    if states.capacity() > 0 || to_idle.capacity() > 0 {
+        let _ = RECYCLE_SCRATCH.try_with(|scratch| scratch.set((states, to_idle)));
     }
 }
 
@@ -2994,3 +3048,59 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::{disperse, Idle, RECYCLE_SCRATCH};
+
+    #[test]
+    fn disperse_counts_across_both_pools() {
+        let mut idle: ([Vec<Idle<&str>>; 2], u64) = ([Vec::new(), Vec::new()], 0);
+        let over = disperse(
+            &mut idle,
+            [("a", 0, 0), ("b", 0, 1), ("c", 0, 0), ("d", 0, 1)],
+            (3, u64::MAX),
+        );
+        assert_eq!(over, ["d"]);
+        assert_eq!(idle.0[0].iter().map(|kept| kept.0).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(idle.0[1].iter().map(|kept| kept.0).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(idle.1, 0);
+    }
+
+    #[test]
+    fn disperse_bytes_are_cumulative_and_checked_per_item() {
+        let mut idle: ([Vec<Idle<u8>>; 2], u64) = ([Vec::new(), Vec::new()], 0);
+        // 6 + 5 is over 10, but the 4 after it fits in what the 6 left: an
+        // item over the limit does not stop the ones after it.
+        let over = disperse(&mut idle, [(1, 6, 0), (2, 5, 0), (3, 4, 1)], (usize::MAX, 10));
+        assert_eq!(over, [2]);
+        assert_eq!(idle.1, 10);
+        assert_eq!(idle.0[0].len(), 1);
+        assert_eq!(idle.0[1].len(), 1);
+    }
+
+    #[test]
+    fn disperse_starts_from_what_the_pools_hold() {
+        let mut idle: ([Vec<Idle<u8>>; 2], u64) = ([vec![Idle(0, 9)], Vec::new()], 9);
+        let over = disperse(&mut idle, [(1, 2, 1)], (2, 10));
+        assert_eq!(over, [1]);
+        assert_eq!(idle.1, 9);
+    }
+
+    #[test]
+    fn recycle_keeps_its_scratch_between_calls() {
+        RECYCLE_SCRATCH.with(|scratch| {
+            let (mut states, mut to_idle) = scratch.take();
+            states.reserve(8);
+            to_idle.reserve(8);
+            scratch.set((states, to_idle));
+        });
+        super::recycle(Vec::new(), &[]);
+        RECYCLE_SCRATCH.with(|scratch| {
+            let (states, to_idle) = scratch.take();
+            assert!(states.capacity() >= 8);
+            assert!(to_idle.capacity() >= 8);
+            scratch.set((states, to_idle));
+        });
+    }
+}
