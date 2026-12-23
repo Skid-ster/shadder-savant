@@ -35,6 +35,7 @@ pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
 pub mod xsystem;
+pub mod xvd;
 pub mod xuser;
 
 use crate::HleModule;
