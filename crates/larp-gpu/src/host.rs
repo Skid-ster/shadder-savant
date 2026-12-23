@@ -15891,6 +15891,9 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // What is left to do about the Present's result, read after the
+        // unsafe block (to make the swap chain again, if it says so).
+        let outcome;
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -16062,7 +16065,7 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                let shown = if let (Some(own), Some(staging)) =
+                let (shown, left) = if let (Some(own), Some(staging)) =
                     (p.present_queue.as_deref(), staged.as_ref())
                 {
                     let turn = own.present();
@@ -16073,22 +16076,40 @@ impl Host {
                         staging,
                     );
                     if copied {
-                        let shown =
-                            turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
+                        let (shown, outcome) = present_recovering(&p.swap_chain, || {
+                            turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags))
+                        });
                         turn.presented();
-                        Some(shown)
+                        (Some(shown), outcome)
                     } else {
                         tracing::warn!(
                             "presents: skipping Present after a failed staging->backbuffer copy on \
                              PresentQueue"
                         );
-                        None
+                        (None, present_queue::PresentOutcome::Failed)
                     }
                 } else {
-                    Some(p.swap_chain.Present(sync_interval, flags))
+                    let (shown, outcome) = present_recovering(&p.swap_chain, || {
+                        p.swap_chain.Present(sync_interval, flags)
+                    });
+                    (Some(shown), outcome)
                 };
+                outcome = left;
                 if let Some(shown) = shown {
                     presented(shown);
+                }
+                if outcome == present_queue::PresentOutcome::DeviceRemoved {
+                    // The device is gone: reported and ended as at a
+                    // submission (host.rs:10201-10217), never retried. Only
+                    // when the device itself says so, so a stray HRESULT
+                    // cannot end a live run.
+                    if let Err(e) = self.device.GetDeviceRemovedReason() {
+                        fail(format_args!(
+                            "host GPU device removed at the present: swap chain Present returned \
+                             {:#010x} ({e})",
+                            shown.map_or(0, |r| r.0 as u32)
+                        ));
+                    }
                 }
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
@@ -16100,6 +16121,29 @@ impl Host {
             }
             vblanks::drain(&p.swap_chain);
             p.meter.frame(p.hwnd);
+            if outcome == present_queue::PresentOutcome::Recreate {
+                // The mode changed under the chain (or a lost output did not
+                // come back): let it go and make it again at the next
+                // present, instead of dropping every frame on a chain that
+                // cannot present. The queue's copies must be drained first.
+                let drained = p
+                    .present_queue
+                    .as_deref()
+                    .is_none_or(|own| own.idle() == present_queue::DrainOutcome::Drained);
+                if drained {
+                    settle_now(WHY_SYNC);
+                    *presenter = None;
+                    tracing::warn!(
+                        "swap chain: Present asked for the swap chain to be made again (mode \
+                         change); making it again at the next present"
+                    );
+                } else {
+                    tracing::warn!(
+                        "swap chain: Present asked for the swap chain to be made again, but the \
+                         PresentQueue did not drain; keeping it"
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -16443,6 +16487,68 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
+/// Presents with the recovery a retry can give
+/// ([`present_queue::present_outcome`]): a card still drawing or a mode
+/// change in progress is tried again after a short pause; a lost or
+/// unavailable output leaves exclusive fullscreen first. Bounded by
+/// [`present_queue::PRESENT_RETRIES`], as upstream
+/// (`present_recovery.cpp:19-29`, `d3d12_xs_shim.cpp:20066-20112`). Returns
+/// the last result and what is left to do about it: a still-lost output asks
+/// for the swap chain to be made again rather than dropping the frame for
+/// good, while a removed device is only reported (never retried).
+fn present_recovering(
+    swap_chain: &IDXGISwapChain3,
+    mut present: impl FnMut() -> windows::core::HRESULT,
+) -> (windows::core::HRESULT, present_queue::PresentOutcome) {
+    let mut result = present();
+    let mut outcome = present_queue::present_outcome(result.0);
+    for _ in 0..present_queue::PRESENT_RETRIES {
+        match outcome {
+            present_queue::PresentOutcome::Retry => {
+                std::thread::sleep(present_queue::PRESENT_RETRY_PAUSE);
+            }
+            present_queue::PresentOutcome::LeaveExclusiveAndRetry => {
+                // SAFETY: our swap chain; a plain query and request.
+                let left = unsafe {
+                    let mut fullscreen = windows::core::BOOL(0);
+                    match swap_chain
+                        .GetFullscreenState(Some(std::ptr::from_mut(&mut fullscreen)), None)
+                    {
+                        Ok(()) if fullscreen.as_bool() => {
+                            swap_chain.SetFullscreenState(false, None::<&IDXGIOutput>).is_ok()
+                        }
+                        Ok(()) => false,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "presents: could not ask the swap chain whether it is in exclusive fullscreen"
+                            );
+                            false
+                        }
+                    }
+                };
+                if !left {
+                    tracing::debug!(
+                        "presents: nothing exclusive to leave; retrying the present anyway"
+                    );
+                }
+            }
+            _ => break,
+        }
+        result = present();
+        outcome = present_queue::present_outcome(result.0);
+        tracing::debug!(
+            result = format_args!("{:#010x}", result.0 as u32),
+            ?outcome,
+            "presents: retried a present the output did not take"
+        );
+        if outcome == present_queue::PresentOutcome::Shown {
+            break;
+        }
+    }
+    (result, present_queue::after_retries(outcome))
+}
+
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
@@ -16455,11 +16561,21 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
         said.push(result.0);
-        tracing::warn!(
-            result = format_args!("{:#010x}", result.0 as u32),
-            message = %result.message(),
-            "swap chain: Present did not plainly succeed (said once per result)"
-        );
+        if result.is_ok() {
+            // A success status (the window occluded, a mode change): the
+            // output took the call, though the frame may not be shown.
+            tracing::debug!(
+                result = format_args!("{:#010x}", result.0 as u32),
+                message = %result.message(),
+                "swap chain: Present returned a status (said once per result)"
+            );
+        } else {
+            tracing::warn!(
+                result = format_args!("{:#010x}", result.0 as u32),
+                message = %result.message(),
+                "swap chain: Present did not plainly succeed (said once per result)"
+            );
+        }
     }
 }
 

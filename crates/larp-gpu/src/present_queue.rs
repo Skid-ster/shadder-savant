@@ -649,9 +649,127 @@ impl Present<'_> {
     }
 }
 
+/// Present HRESULTs, as bit patterns (upstream `present_recovery.cpp:10-15`
+/// names them the same way): the `windows` crate has the `DXGI_ERROR_*`
+/// ones but not the `DXGI_STATUS_*` success codes, so all are named here.
+const DXGI_STATUS_MODE_CHANGED: i32 = 0x087A0002u32 as i32;
+const DXGI_STATUS_MODE_CHANGE_IN_PROGRESS: i32 = 0x087A0003u32 as i32;
+const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A000Au32 as i32;
+const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A0005u32 as i32;
+const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A0007u32 as i32;
+const DXGI_ERROR_MODE_CHANGE_IN_PROGRESS: i32 = 0x887A0025u32 as i32;
+const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A0026u32 as i32;
+const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: i32 = 0x887A0022u32 as i32;
+
+/// What to do about a swap chain `Present` result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    /// The output took the frame, or the result is a success status.
+    Shown,
+    /// Try the same present again after a short pause.
+    Retry,
+    /// Leave exclusive fullscreen, then try again.
+    LeaveExclusiveAndRetry,
+    /// The swap chain cannot present any more: make it again.
+    Recreate,
+    /// The device is gone (removed or reset): fatal, and reported.
+    DeviceRemoved,
+    /// Any other failure: the frame is dropped, as before.
+    Failed,
+}
+
+/// How many times a present a retry can fix is tried again: as upstream
+/// (`present_recovery.h:30`, `kPresentRecoveryRetries`).
+pub(crate) const PRESENT_RETRIES: u32 = 3;
+
+/// The pause before a retried present: upstream waits 2 ms for a mode change
+/// still in progress (`d3d12_xs_shim.cpp:20092`).
+pub(crate) const PRESENT_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The action for a `Present` result. Success codes (a positive HRESULT)
+/// are not errors: `DXGI_STATUS_OCCLUDED` means the window is not shown and
+/// the present is held, and `DXGI_STATUS_MODE_CHANGE_IN_PROGRESS` is a
+/// status too. Anything a retry cannot fix stays fatal or is dropped as
+/// before, so no result can turn into an endless retry.
+pub(crate) fn present_outcome(result: i32) -> PresentOutcome {
+    if result >= 0 {
+        return match result {
+            // The mode changed: the chain was made for the old one.
+            DXGI_STATUS_MODE_CHANGED => PresentOutcome::Recreate,
+            // In progress: it may be over by the next try.
+            DXGI_STATUS_MODE_CHANGE_IN_PROGRESS => PresentOutcome::Retry,
+            _ => PresentOutcome::Shown,
+        };
+    }
+    match result {
+        // The card was still drawing, or a mode change was in progress: the
+        // output was busy, not broken (upstream `present_recovery.cpp:24-25`).
+        DXGI_ERROR_WAS_STILL_DRAWING | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS => PresentOutcome::Retry,
+        // A lost output or one not available: leave exclusive fullscreen and
+        // try again (upstream `present_recovery.cpp:21-23`).
+        DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => {
+            PresentOutcome::LeaveExclusiveAndRetry
+        }
+        // Fatal, and reported: never retried (upstream `present_recovery.cpp:26-27`
+        // classifies them as none, and the caller marks the device removed).
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET => PresentOutcome::DeviceRemoved,
+        _ => PresentOutcome::Failed,
+    }
+}
+
+/// What is left to do once [`PRESENT_RETRIES`] are spent: a still-lost
+/// output is worth making the swap chain again, while a still-busy one is
+/// given up on (the frame is dropped, as before); nothing else changes.
+pub(crate) fn after_retries(outcome: PresentOutcome) -> PresentOutcome {
+    match outcome {
+        PresentOutcome::LeaveExclusiveAndRetry => PresentOutcome::Recreate,
+        PresentOutcome::Retry => PresentOutcome::Failed,
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_recovery_retries_what_it_can_and_reports_what_it_cannot() {
+        // Success, including the status codes Present returns when the
+        // output is not ready: nothing to recover.
+        assert_eq!(present_outcome(0), PresentOutcome::Shown);
+        assert_eq!(present_outcome(0x087A0001u32 as i32), PresentOutcome::Shown); // DXGI_STATUS_OCCLUDED
+        // A mode change: one still in progress is retried, a changed mode
+        // needs the swap chain made again.
+        assert_eq!(present_outcome(0x087A0003u32 as i32), PresentOutcome::Retry); // DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        assert_eq!(present_outcome(0x087A0002u32 as i32), PresentOutcome::Recreate); // DXGI_STATUS_MODE_CHANGED
+        assert_eq!(present_outcome(0x887A0025u32 as i32), PresentOutcome::Retry); // DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+        // A card still drawing is not an error: try again.
+        assert_eq!(present_outcome(0x887A000Au32 as i32), PresentOutcome::Retry); // DXGI_ERROR_WAS_STILL_DRAWING
+        // A lost or unavailable output: leave exclusive fullscreen and retry.
+        assert_eq!(present_outcome(0x887A0026u32 as i32), PresentOutcome::LeaveExclusiveAndRetry); // DXGI_ERROR_ACCESS_LOST
+        assert_eq!(
+            present_outcome(0x887A0022u32 as i32),
+            PresentOutcome::LeaveExclusiveAndRetry
+        ); // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        // A removed or reset device is fatal, and reported.
+        assert_eq!(present_outcome(0x887A0005u32 as i32), PresentOutcome::DeviceRemoved); // DXGI_ERROR_DEVICE_REMOVED
+        assert_eq!(present_outcome(0x887A0007u32 as i32), PresentOutcome::DeviceRemoved); // DXGI_ERROR_DEVICE_RESET
+        // Anything else: as before, the frame is dropped.
+        assert_eq!(present_outcome(0x80004005u32 as i32), PresentOutcome::Failed); // E_FAIL
+        assert_eq!(present_outcome(0x887A0001u32 as i32), PresentOutcome::Failed); // DXGI_ERROR_INVALID_CALL
+        // After the bounded retries: a still-lost output is worth a new swap
+        // chain; a still-busy one is dropped, as before.
+        assert_eq!(
+            after_retries(PresentOutcome::LeaveExclusiveAndRetry),
+            PresentOutcome::Recreate
+        );
+        assert_eq!(after_retries(PresentOutcome::Retry), PresentOutcome::Failed);
+        assert_eq!(after_retries(PresentOutcome::Shown), PresentOutcome::Shown);
+        assert_eq!(
+            after_retries(PresentOutcome::DeviceRemoved),
+            PresentOutcome::DeviceRemoved
+        );
+    }
 
     #[test]
     fn a_present_goes_to_the_dedicated_queue_only_when_it_owns_the_swap_chain() {
