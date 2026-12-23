@@ -25,8 +25,11 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod sweepfree;
+mod sweepthread;
 pub(crate) mod sendprep;
 mod vblanks;
+#[path = "present_queue.rs"]
+mod present_queue;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -782,11 +785,30 @@ fn sweep() {
     {
         return;
     }
+    let began = std::time::Instant::now();
+    if sweepthread::on() && sweepthread::ask(now) {
+        sweepthread::submit_side(began.elapsed());
+        return;
+    }
+    sweep_pass();
+}
+
+/// [`sweep`]'s once-a-second work: on the submitting thread, or on the
+/// sweep's thread ([`sweepthread`], `LARP_SWEEP_OFF_THREAD=1`). Each step
+/// lets go only of what nothing names ([`retire`] keeps what a submission may
+/// still read), under the locks of what it takes.
+fn sweep_pass() {
+    let now = now_ms();
+    sweepthread::slice("the pipeline lists");
     crate::pipeline::save_lists_soon();
+    sweepthread::slice("the driver cache");
     crate::drivercache::start();
+    sweepthread::slice("the windows");
     crate::shadow::let_go_idle();
+    sweepthread::slice("the card spares");
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
+    sweepthread::slice("the uploads");
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
 }
@@ -15035,8 +15057,21 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+/// Whether frame generation is asked for or running now: it renders the swap
+/// chain's buffer on the graphics queue, so a dedicated present queue may not
+/// own the swap chain ([`present_queue::can_own`]).
+fn generating_now() -> bool {
+    !crate::dlssfg::status().is_empty()
+        || crate::dlssfg::running().is_some()
+        || crate::dlssfg::generated_each() != 0
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// The dedicated present queue the swap chain was made on, when one was
+    /// ([`present_queue`]): presents and the staging copy run there, not
+    /// behind the title's draws on [`crate::queues::GRAPHICS`].
+    present_queue: Option<std::sync::Arc<present_queue::PresentQueue>>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -15736,6 +15771,24 @@ impl Host {
                 }
             };
         }
+        // A swap chain on a dedicated present queue cannot take frame
+        // generation or Frame Warp work, which writes its buffer on the
+        // graphics queue: let it go and make the swap chain again on the
+        // graphics queue at the next present.
+        let dedicated = presenter.as_ref().is_some_and(|p| p.present_queue.is_some());
+        if dedicated && !present_queue::can_own(generating_now(), crate::framewarp::active()) {
+            let drained = presenter
+                .as_ref()
+                .and_then(|p| p.present_queue.as_ref())
+                .is_none_or(|q| q.idle() == present_queue::DrainOutcome::Drained);
+            if drained {
+                settle_now(WHY_SYNC);
+                *presenter = None;
+            } else {
+                tracing::warn!("presents: PresentQueue did not drain; showing nothing this frame");
+            }
+            return None;
+        }
         let p = presenter.as_mut()?;
         // Issue #96: if the HWND was destroyed under the swap chain (session change, a close
         // that reached the title's own procedure), end the run instead of running on as a
@@ -15752,6 +15805,20 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // The present queue's copies hold them too: drain it before the
+            // swap chain lets them go.
+            if let Some(own) = p.present_queue.as_deref() {
+                match own.idle() {
+                    present_queue::DrainOutcome::Drained => {}
+                    outcome => {
+                        tracing::warn!(
+                            ?outcome,
+                            "swap chain: PresentQueue not drained; not resizing"
+                        );
+                        return None;
+                    }
+                }
+            }
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
@@ -15800,7 +15867,23 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        // Frame generation writes the swap chain's buffer on the graphics
+        // queue: with a dedicated present queue owning it, skip it if it was
+        // switched on between the check above and here.
+        let can_generate = p.present_queue.is_none()
+            || present_queue::can_own(generating_now(), crate::framewarp::active());
+        if !can_generate {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "presents: frame generation or Frame Warp came on while a PresentQueue owns the \
+                     swap chain; not generating until the swap chain is made again (said once)"
+                );
+            }
+        }
+        let dlssfg_presented = !xefg
+            && can_generate
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15809,9 +15892,31 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // On a dedicated-queue swap chain the graphics queue never writes
+            // the back buffer: the picture is made in `staging` and copied to
+            // the buffer on the present queue ([`present_queue`]).
+            let staged = if let Some(own) = p.present_queue.as_deref() {
+                if !own.before_copy(&self.queues[crate::queues::GRAPHICS]) {
+                    tracing::warn!(
+                        "presents: skipping plain present (PresentQueue before_copy wait failed or \
+                         quarantined)"
+                    );
+                    return None;
+                }
+                let Some(staging) = own.staging(&self.device, &buffer) else {
+                    tracing::warn!(
+                        "presents: skipping plain present (staging texture allocation failed)"
+                    );
+                    return None;
+                };
+                Some(staging)
+            } else {
+                None
+            };
+            let back = staged.as_ref().unwrap_or(&buffer);
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -15850,7 +15955,7 @@ impl Host {
             let drawn = !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
+                list.ResourceBarrier(&[transition(back, *state, next)]);
                 *state = next;
             };
             to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -15878,7 +15983,7 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            list.CopyResource(&back, copy_src);
+            list.CopyResource(back, copy_src);
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
@@ -15893,14 +15998,14 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for plane in &over {
-                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
+                        crate::capture::read_back(&self.device, list, back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
                     }
@@ -15912,7 +16017,7 @@ impl Host {
                 if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
-                crate::overlay::record(self, list, &back, format, width, height)
+                crate::overlay::record(self, list, back, format, width, height)
             } else {
                 None
             };
@@ -15923,7 +16028,7 @@ impl Host {
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
             if state != D3D12_RESOURCE_STATE_PRESENT {
-                list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
+                list.ResourceBarrier(&[transition(back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
             crate::cardzones::layer_close(list);
             copy.close();
@@ -15955,7 +16060,34 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let shown = if let (Some(own), Some(staging)) =
+                    (p.present_queue.as_deref(), staged.as_ref())
+                {
+                    let turn = own.present();
+                    let copied = turn.copy_to_back(
+                        &self.device,
+                        &self.queues[crate::queues::GRAPHICS],
+                        &buffer,
+                        staging,
+                    );
+                    if copied {
+                        let shown =
+                            turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
+                        turn.presented();
+                        Some(shown)
+                    } else {
+                        tracing::warn!(
+                            "presents: skipping Present after a failed staging->backbuffer copy on \
+                             PresentQueue"
+                        );
+                        None
+                    }
+                } else {
+                    Some(p.swap_chain.Present(sync_interval, flags))
+                };
+                if let Some(shown) = shown {
+                    presented(shown);
+                }
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -16049,14 +16181,29 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = if let Some(intel) =
+            let (swap_chain, present_queue) = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
-                intel
+                (intel, None)
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                // A dedicated present queue owns the swap chain only when no
+                // frame generation or Frame Warp writes it on the graphics queue.
+                let dedicated =
+                    if present_queue::can_own(generating_now(), crate::framewarp::active()) {
+                        present_queue::create(&self.device)
+                    } else {
+                        tracing::info!(
+                            "presents: on the graphics queue (frame generation or Frame Warp)"
+                        );
+                        None
+                    };
+                let queue = dedicated
+                    .as_ref()
+                    .map_or(&self.queues[crate::queues::GRAPHICS], |q| q.queue());
+                let chain = factory
+                    .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?;
+                (chain, dedicated)
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -16107,6 +16254,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                present_queue,
                 width,
                 height,
                 format,

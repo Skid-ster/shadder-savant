@@ -63,6 +63,10 @@
 //!
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
+//!
+//! A swap chain made on a dedicated present queue (`crate::host::present_queue`,
+//! `LARP_PRESENT_QUEUE=1`) is not one of these: that queue belongs to the swap
+//! chain, and the graphics queue only fills its staging texture.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -141,7 +145,15 @@ fn one() -> bool {
 
 /// The other host queue.
 pub(crate) const fn other(queue: usize) -> usize {
+    debug_assert!(is_host_queue(queue));
     1 - queue
+}
+
+/// Whether `queue` is one of the title's host queues. The swap chain's
+/// dedicated present queue, when one exists, is not one of these: it belongs
+/// to the swap chain (`crate::host::present_queue`), not to `Host`.
+pub(crate) const fn is_host_queue(queue: usize) -> bool {
+    queue == GRAPHICS || queue == COMPUTE
 }
 
 /// A host queue's name for the log.
