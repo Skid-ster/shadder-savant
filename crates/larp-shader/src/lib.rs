@@ -56,6 +56,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/const_fold.rs"),
         include_str!("emit/container.rs"),

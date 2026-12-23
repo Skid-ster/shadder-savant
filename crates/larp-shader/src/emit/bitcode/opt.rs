@@ -770,6 +770,7 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+        self.verify_if_enabled("optimise");
     }
 
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
