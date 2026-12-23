@@ -97,6 +97,11 @@ extern "system" fn compare(_: This, a: Handle, b: Handle) -> i32 {
     i32::from(a != b)
 }
 
+/// The console allows this many signed-in users.
+extern "system" fn get_max_users(_: This, out: *mut u32) -> HRESULT {
+    put(out, 16)
+}
+
 /// The async provider for adding a user: done at once, the result is a
 /// handle.
 extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
@@ -172,6 +177,39 @@ extern "system" fn get_gamertag(
     };
     put_string(text, size, buffer, used)
 }
+
+static PICTURE: u8 = 0;
+/// A 1x1 RGBA PNG: the placeholder picture of a user with no custom one.
+const PICTURE_PNG: [u8; 67] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+/// The user has no custom picture, so the default one is handed back whole:
+/// done at once, no network.
+extern "system" fn get_picture_async(
+    _: This,
+    _: Handle,
+    _size: u32,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    xasync::finished_with(block, (&raw const PICTURE).cast(), Ok(PICTURE_PNG.to_vec()))
+}
+extern "system" fn picture_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    xasync::XAsyncGetResultSize(block, out)
+}
+extern "system" fn picture_result(
+    _: This,
+    block: *mut AsyncBlock,
+    size: usize,
+    buffer: *mut c_void,
+    used: *mut usize,
+) -> HRESULT {
+    xasync::XAsyncGetResult(block, (&raw const PICTURE).cast(), size, buffer, used)
+}
 /// Granted; deny reason 0 (none).
 extern "system" fn check_privilege(
     _: This,
@@ -211,6 +249,38 @@ extern "system" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> 
     xasync::XAsyncGetResult(block, (&raw const RESOLVE).cast(), 0, none, none.cast())
 }
 
+static RESOLVE_ISSUE: u8 = 0;
+static RESOLVE_ISSUE_UTF16: u8 = 0;
+
+/// Offline there is no service issue behind the URL and no UI to show:
+/// the call completes as the console does when no action is needed.
+extern "system" fn resolve_issue_async(
+    _: This,
+    _: Handle,
+    url: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::debug!(url = text(url).unwrap_or_default(), "resolve issue: no UI offline");
+    xasync::finished(block, (&raw const RESOLVE_ISSUE).cast(), S_OK)
+}
+extern "system" fn resolve_issue_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const RESOLVE_ISSUE).cast(), 0, none, none.cast())
+}
+extern "system" fn resolve_issue_utf16_async(
+    _: This,
+    _: Handle,
+    _url: *const u16,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::debug!("resolve issue (UTF-16): no UI offline");
+    xasync::finished(block, (&raw const RESOLVE_ISSUE_UTF16).cast(), S_OK)
+}
+extern "system" fn resolve_issue_utf16_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const RESOLVE_ISSUE_UTF16).cast(), 0, none, none.cast())
+}
+
 /// The documented "failed to get token": tokens come from the service.
 pub const FAILED_TO_GET_TOKEN: HRESULT = 0x8924_5111_u32 as i32;
 
@@ -247,6 +317,40 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
+static UTF16_TOKEN: u8 = 0;
+
+/// The UTF-16 form of [`token_async`]: the same offline answer, as the
+/// service is the only source of tokens.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn token_utf16_async(
+    _: This,
+    _: Handle,
+    _options: u32,
+    _method: *const u16,
+    _url: *const u16,
+    _header_count: usize,
+    _headers: *const c_void,
+    _body_size: usize,
+    _body: *const c_void,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::debug!("token and signature (UTF-16): offline");
+    xasync::finished(block, (&raw const UTF16_TOKEN).cast(), FAILED_TO_GET_TOKEN)
+}
+extern "system" fn token_utf16_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    xasync::XAsyncGetResultSize(block, out)
+}
+extern "system" fn token_utf16_result(
+    _: This,
+    block: *mut AsyncBlock,
+    size: usize,
+    buffer: *mut c_void,
+    _data: *mut *const c_void,
+    used: *mut usize,
+) -> HRESULT {
+    xasync::XAsyncGetResult(block, (&raw const UTF16_TOKEN).cast(), size, buffer, used)
+}
+
 /// The user never changes and no device is ever associated, so these
 /// callbacks are never called.
 extern "system" fn register(
@@ -267,8 +371,9 @@ extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Hand
     USER_NOT_FOUND
 }
 
-// Unset slots (no title seen calls them): maximum users, gamer pictures,
-// the UTF-16 token calls, issue resolution.
+// Every slot the public XUser.h declares for this interface version is
+// answered: the user never changes and no device is associated offline, so
+// event, picture and issue slots complete at once.
 static VTABLE: Methods<35> = Methods([
     missing::<0> as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
@@ -276,7 +381,7 @@ static VTABLE: Methods<35> = Methods([
     duplicate as *const (),                // 0x18
     close as *const (),                    // 0x20
     compare as *const (),                  // 0x28
-    missing::<6> as *const (),             // 0x30 maximum users
+    get_max_users as *const (),            // 0x30 maximum users
     add_async as *const (),                // 0x38
     add_result as *const (),               // 0x40
     get_local_id as *const (),             // 0x48
@@ -286,9 +391,9 @@ static VTABLE: Methods<35> = Methods([
     get_is_guest as *const (),             // 0x68
     get_state as *const (),                // 0x70
     get_gamertag as *const (),             // 0x78 older gamertag slot
-    missing::<16> as *const (),            // 0x80 gamer picture: begin
-    missing::<17> as *const (),            // 0x88 result size
-    missing::<18> as *const (),            // 0x90 result
+    get_picture_async as *const (),        // 0x80 gamer picture: begin
+    picture_size as *const (),             // 0x88 result size
+    picture_result as *const (),           // 0x90 result
     get_age_group as *const (),            // 0x98
     check_privilege as *const (),          // 0xa0
     resolve_privilege_async as *const (),  // 0xa8 with UI
@@ -296,13 +401,13 @@ static VTABLE: Methods<35> = Methods([
     token_async as *const (),              // 0xb8 token and signature
     token_size as *const (),               // 0xc0
     token_result as *const (),             // 0xc8
-    missing::<26> as *const (),            // 0xd0 the same, UTF-16: begin
-    missing::<27> as *const (),            // 0xd8 result size
-    missing::<28> as *const (),            // 0xe0 result
-    missing::<29> as *const (),            // 0xe8 resolve issue with UI: begin
-    missing::<30> as *const (),            // 0xf0 result
-    missing::<31> as *const (),            // 0xf8 the same, UTF-16: begin
-    missing::<32> as *const (),            // 0x100 result
+    token_utf16_async as *const (),        // 0xd0 the same, UTF-16: begin
+    token_utf16_size as *const (),         // 0xd8 result size
+    token_utf16_result as *const (),       // 0xe0 result
+    resolve_issue_async as *const (),      // 0xe8 resolve issue with UI: begin
+    resolve_issue_result as *const (),     // 0xf0 result
+    resolve_issue_utf16_async as *const (), // 0xf8 the same, UTF-16: begin
+    resolve_issue_utf16_result as *const (), // 0x100 result
     register as *const (),                 // 0x108 change event
     unregister as *const (),               // 0x110
 ]);
@@ -322,3 +427,121 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The function in `VTABLE` slot `index`, as the signature the API
+    /// documents for it.
+    fn slot<T: Copy>(index: usize) -> T {
+        assert!(index < VTABLE.0.len());
+        // SAFETY: a method table entry is a function address; the caller gives
+        // the matching signature for the slot it asks for.
+        unsafe { std::mem::transmute_copy(&VTABLE.0[index]) }
+    }
+
+    fn block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    #[test]
+    fn every_public_slot_answers_instead_of_refusing() {
+        let this = &OBJECT as *const Object;
+        let user = &USER as Handle;
+
+        // 0x30 maximum users.
+        let max_users: extern "system" fn(*const Object, *mut u32) -> HRESULT = slot(6);
+        let mut max = 0;
+        assert_eq!(max_users(this, &mut max), S_OK);
+        assert_eq!(max, 16);
+
+        // 0x80/0x88/0x90 gamer picture: the default one, done at once.
+        let picture: extern "system" fn(
+            *const Object, Handle, u32, *mut AsyncBlock,
+        ) -> HRESULT = slot(16);
+        let mut picture_block = block();
+        assert_eq!(picture(this, user, 0, &mut picture_block), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut picture_block, true), S_OK);
+        let picture_size: extern "system" fn(
+            *const Object, *mut AsyncBlock, *mut usize,
+        ) -> HRESULT = slot(17);
+        let mut size = 0;
+        assert_eq!(picture_size(this, &mut picture_block, &mut size), S_OK);
+        assert_eq!(size, PICTURE_PNG.len());
+        let picture_result: extern "system" fn(
+            *const Object, *mut AsyncBlock, usize, *mut c_void, *mut usize,
+        ) -> HRESULT = slot(18);
+        let mut buffer = [0u8; 128];
+        let mut used = 0;
+        assert_eq!(
+            picture_result(
+                this,
+                &mut picture_block,
+                buffer.len(),
+                buffer.as_mut_ptr().cast(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(used, PICTURE_PNG.len());
+        assert_eq!(&buffer[..used], &PICTURE_PNG);
+
+        // 0xd0/0xd8/0xe0 the UTF-16 token calls: offline, no service token.
+        let token: extern "system" fn(
+            *const Object, Handle, u32, *const u16, *const u16, usize,
+            *const c_void, usize, *const c_void, *mut AsyncBlock,
+        ) -> HRESULT = slot(26);
+        let mut token_block = block();
+        assert_eq!(
+            token(
+                this, user, 0, std::ptr::null(), std::ptr::null(), 0,
+                std::ptr::null(), 0, std::ptr::null(), &mut token_block
+            ),
+            S_OK
+        );
+        assert_eq!(
+            xasync::XAsyncGetStatus(&mut token_block, true),
+            FAILED_TO_GET_TOKEN
+        );
+        let token_size: extern "system" fn(
+            *const Object, *mut AsyncBlock, *mut usize,
+        ) -> HRESULT = slot(27);
+        let mut token_len = 0;
+        assert_eq!(token_size(this, &mut token_block, &mut token_len), FAILED_TO_GET_TOKEN);
+
+        // 0xe8/0xf0 and 0xf8/0x100 issue resolution: no UI offline, done.
+        for (begin, result) in [(29, 30), (31, 32)] {
+            let resolve: extern "system" fn(
+                *const Object, Handle, *const c_char, *mut AsyncBlock,
+            ) -> HRESULT = slot(begin);
+            let mut resolve_block = block();
+            assert_eq!(
+                resolve(this, user, c"https://example.invalid/".as_ptr(), &mut resolve_block),
+                S_OK
+            );
+            assert_eq!(xasync::XAsyncGetStatus(&mut resolve_block, true), S_OK);
+            let result: extern "system" fn(*const Object, *mut AsyncBlock) -> HRESULT = slot(result);
+            assert_eq!(result(this, &mut resolve_block), S_OK);
+        }
+    }
+
+    #[test]
+    fn the_utf16_issue_slot_takes_a_wide_url() {
+        let this = &OBJECT as *const Object;
+        let user = &USER as Handle;
+        let begin: extern "system" fn(
+            *const Object, Handle, *const u16, *mut AsyncBlock,
+        ) -> HRESULT = slot(31);
+        let wide: Vec<u16> = "https://example.invalid/\0".encode_utf16().collect();
+        let mut block = block();
+        assert_eq!(begin(this, user, wide.as_ptr(), &mut block), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
+    }
+}
+

@@ -1179,6 +1179,30 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
+/// Opens the provider for the only user and `config` under the title's saves.
+fn open_provider(config: *const c_char) -> Result<*mut Provider, HRESULT> {
+    let saves = runtime::title().saves();
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        save_warning!("open_provider", "missing_save_root", NO_ACCESS);
+        return Err(NO_ACCESS);
+    }
+    Provider::open(&saves, text(config).as_deref()).map(give)
+}
+
+/// Blocking form (0x18): the same provider the async pair opens.
+extern "system" fn initialize(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    _sync_on_demand: bool,
+    out: *mut *mut Provider,
+) -> HRESULT {
+    match open_provider(config) {
+        Ok(provider) => put(out, provider),
+        Err(hr) => hr,
+    }
+}
+
 extern "system" fn initialize_async(
     _: This,
     _user: *const c_void,
@@ -1186,13 +1210,7 @@ extern "system" fn initialize_async(
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let saves = runtime::title().saves();
-    let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        save_warning!("open_provider", "missing_save_root", NO_ACCESS);
-        Err(NO_ACCESS)
-    } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
-    };
+    let result = open_provider(config).map(xasync::bytes);
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
 extern "system" fn initialize_result(
@@ -1220,17 +1238,34 @@ extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) 
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
 }
 
+/// Blocking form (0x38) of the quota query.
+extern "system" fn get_quota(_: This, provider: *const Provider, out: *mut i64) -> HRESULT {
+    match get(provider) {
+        Some(p) => put(out, p.remaining() as i64),
+        None => E_INVALIDARG,
+    }
+}
+
+/// Blocking form (0x50) of the container delete.
+extern "system" fn delete_container(
+    _: This,
+    provider: *const Provider,
+    name: *const c_char,
+) -> HRESULT {
+    match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        _ => E_INVALIDARG,
+    }
+}
+
 extern "system" fn delete_async(
     _: This,
     provider: *const Provider,
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
-    };
+    let hr = delete_container(std::ptr::null(), provider, name);
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -1270,6 +1305,21 @@ extern "system" fn enumerate_containers(
     S_OK
 }
 
+extern "system" fn enumerate_containers_named(
+    _: This,
+    provider: *const Provider,
+    prefix: *const c_char,
+    context: *mut c_void,
+    callback: Option<ContainerCallback>,
+) -> HRESULT {
+    let (Some(p), Some(callback)) = (get(provider), callback) else {
+        return E_INVALIDARG;
+    };
+    let prefix = text(prefix).unwrap_or_default();
+    report(&p.root, |name| name.starts_with(&prefix), context, callback);
+    S_OK
+}
+
 /// The container exists once an update to it is submitted.
 extern "system" fn create_container(
     _: This,
@@ -1296,10 +1346,21 @@ extern "system" fn enumerate_blobs(
     context: *mut c_void,
     callback: Option<BlobCallback>,
 ) -> HRESULT {
+    let prefix = text(prefix).unwrap_or_default();
+    enumerate_blobs_in(container, &prefix, context, callback)
+}
+
+/// Calls `callback` with each blob of the container whose name starts with
+/// `prefix`, in name order.
+fn enumerate_blobs_in(
+    container: *const Container,
+    prefix: &str,
+    context: *mut c_void,
+    callback: Option<BlobCallback>,
+) -> HRESULT {
     let (Some(c), Some(callback)) = (get(container), callback) else {
         return E_INVALIDARG;
     };
-    let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
         match current_named(&c.dir, &c.name) {
@@ -1311,7 +1372,7 @@ extern "system" fn enumerate_blobs(
             }
         }
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(prefix)) {
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
@@ -1322,6 +1383,15 @@ extern "system" fn enumerate_blobs(
         }
     }
     S_OK
+}
+
+extern "system" fn enumerate_all_blobs(
+    _: This,
+    container: *const Container,
+    context: *mut c_void,
+    callback: Option<BlobCallback>,
+) -> HRESULT {
+    enumerate_blobs_in(container, "", context, callback)
 }
 
 extern "system" fn read_blobs(
@@ -1484,26 +1554,35 @@ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }
 
+/// Blocking form (0xd8) of the update submit: the same all-or-nothing commit,
+/// run on this thread under the saves turn.
+extern "system" fn submit_sync(_: This, update: *const Arc<Update>) -> HRESULT {
+    match get(update) {
+        Some(update) => update.apply(saves_lock()),
+        None => E_INVALIDARG,
+    }
+}
+
 static VTABLE: Methods<30> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),         // 0x18 initialize (blocking)
+    initialize as *const (),           // 0x18 initialize (blocking)
     initialize_async as *const (),     // 0x20
     initialize_result as *const (),    // 0x28
     close_provider as *const (),       // 0x30
-    missing::<7> as *const (),         // 0x38 remaining quota (blocking)
+    get_quota as *const (),            // 0x38 remaining quota (blocking)
     quota_async as *const (),          // 0x40
     quota_result as *const (),         // 0x48
-    missing::<10> as *const (),        // 0x50 delete (blocking)
+    delete_container as *const (),     // 0x50 delete (blocking)
     delete_async as *const (),         // 0x58
     delete_result as *const (),        // 0x60
     container_info as *const (),       // 0x68
     enumerate_containers as *const (), // 0x70
-    missing::<15> as *const (),        // 0x78 by name prefix
+    enumerate_containers_named as *const (), // 0x78 by name prefix
     create_container as *const (),     // 0x80
     close_container as *const (),      // 0x88
-    missing::<18> as *const (),        // 0x90 all blob info
+    enumerate_all_blobs as *const (),  // 0x90 all blob info
     enumerate_blobs as *const (),      // 0x98 by name prefix
     read_blobs as *const (),           // 0xa0
     read_async as *const (),           // 0xa8
@@ -1512,7 +1591,7 @@ static VTABLE: Methods<30> = Methods([
     close_update as *const (),         // 0xc0
     write_blob as *const (),           // 0xc8
     delete_blob as *const (),          // 0xd0
-    missing::<27> as *const (),        // 0xd8 submit (blocking)
+    submit_sync as *const (),          // 0xd8 submit (blocking)
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);

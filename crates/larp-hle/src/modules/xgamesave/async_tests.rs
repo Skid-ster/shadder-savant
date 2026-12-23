@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -9,6 +10,15 @@ use xasync::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The function in `VTABLE` slot `index`, as the signature the API documents
+/// for it. Tests name each slot's signature where they call it.
+fn slot<T: Copy>(index: usize) -> T {
+    assert!(index < VTABLE.0.len());
+    // SAFETY: a method table entry is a function address; the caller gives the
+    // matching signature for the slot it asks for.
+    unsafe { std::mem::transmute_copy(&VTABLE.0[index]) }
+}
 
 pub(super) fn block() -> AsyncBlock {
     AsyncBlock {
@@ -285,4 +295,89 @@ fn immediate_completion_can_wait_for_another_submit_and_delete() {
     assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), (S_OK, S_OK, S_OK));
     assert!(!container_dir(&fixture.0, "slot").exists());
     XTaskQueueCloseHandle(queue);
+}
+
+#[test]
+fn the_blocking_and_enumeration_slots_answer_instead_of_refusing() {
+    extern "system" fn collect_container(info: *const ContainerInfo, context: *mut c_void) -> bool {
+        // SAFETY: `report` passes a live info record and our own context.
+        let seen = unsafe { &mut *context.cast::<Vec<String>>() };
+        seen.push(unsafe { CStr::from_ptr((*info).name) }.to_string_lossy().into_owned());
+        true
+    }
+    extern "system" fn collect_blob(info: *const BlobInfo, context: *mut c_void) -> bool {
+        // SAFETY: as in `collect_container`.
+        let seen = unsafe { &mut *context.cast::<Vec<(String, u32)>>() };
+        seen.push((
+            unsafe { CStr::from_ptr((*info).name) }.to_string_lossy().into_owned(),
+            unsafe { (*info).size },
+        ));
+        true
+    }
+
+    let fixture = legacy_tests::Fixture::new();
+    let provider = Provider { root: fixture.0.clone() };
+    let saved = provider.container("slot");
+    commit(&saved.dir, 1, "slot", "Slot", &[
+        ("alpha", Source::Data(b"a")),
+        ("beta", Source::Data(b"bb")),
+    ]).unwrap();
+    let other = provider.container("other");
+    commit(&other.dir, 1, "other", "", &[("gamma", Source::Data(b"g"))]).unwrap();
+
+    let this = &OBJECT as *const Object;
+
+    // 0x18 initialize (blocking): a unit test has no title storage root, so
+    // the honest answer is NO_ACCESS, and no provider is written.
+    let initialize: extern "system" fn(
+        *const Object, *const c_void, *const c_char, bool, *mut *mut Provider,
+    ) -> HRESULT = slot(3);
+    let mut opened = null_mut();
+    assert_eq!(initialize(this, null(), c"cfg".as_ptr(), false, &mut opened), NO_ACCESS);
+    assert!(opened.is_null());
+
+    // 0x38 remaining quota (blocking).
+    let quota: extern "system" fn(*const Object, *const Provider, *mut i64) -> HRESULT = slot(7);
+    let mut remaining = -1;
+    assert_eq!(quota(this, &provider, &mut remaining), S_OK);
+    assert_eq!(remaining, provider.remaining() as i64);
+
+    // 0x78 enumerate container info by name prefix.
+    let named: extern "system" fn(
+        *const Object, *const Provider, *const c_char, *mut c_void, Option<ContainerCallback>,
+    ) -> HRESULT = slot(15);
+    let mut containers: Vec<String> = Vec::new();
+    assert_eq!(
+        named(this, &provider, c"sl".as_ptr(), (&raw mut containers).cast(), Some(collect_container)),
+        S_OK
+    );
+    assert_eq!(containers, ["slot"]);
+
+    // 0x90 all blob info of a container.
+    let all_blobs: extern "system" fn(
+        *const Object, *const Container, *mut c_void, Option<BlobCallback>,
+    ) -> HRESULT = slot(18);
+    let mut blobs: Vec<(String, u32)> = Vec::new();
+    assert_eq!(all_blobs(this, &saved, (&raw mut blobs).cast(), Some(collect_blob)), S_OK);
+    assert_eq!(blobs, [("alpha".to_owned(), 1), ("beta".to_owned(), 2)]);
+
+    // 0xd8 submit (blocking) commits like the async pair.
+    let submit: extern "system" fn(*const Object, *const Arc<Update>) -> HRESULT = slot(27);
+    let pending = update(&saved, b"new");
+    assert_eq!(submit(this, pending), S_OK);
+    close_update(null(), pending);
+    assert_eq!(read(&saved, None).unwrap(), [
+        ("alpha".into(), b"a".to_vec()),
+        ("beta".into(), b"bb".to_vec()),
+        ("value".into(), b"new".to_vec()),
+    ]);
+
+    // 0x50 delete (blocking), with the documented invalid-name code.
+    let delete_slot: extern "system" fn(
+        *const Object, *const Provider, *const c_char,
+    ) -> HRESULT = slot(10);
+    assert_eq!(delete_slot(this, &provider, c"slot".as_ptr()), S_OK);
+    assert!(!saved.dir.exists());
+    assert_eq!(delete_slot(this, &provider, c"bad/..".as_ptr()), INVALID_CONTAINER_NAME);
+    assert_eq!(delete_slot(this, &provider, null()), E_INVALIDARG);
 }
