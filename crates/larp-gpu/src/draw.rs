@@ -9,6 +9,7 @@
 //! title sets it.
 
 use std::collections::hash_map::Entry as HashEntry;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -447,10 +448,12 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The host list ([`HostList::id`]), the bound heaps ([`State::heaps`])
+    /// and the view heap's table (its GPU address) that
+    /// [`State::heap_buffers`] and [`State::view_shifts`] last asked the list
+    /// about: a bind of the same takes no lock of the list's, and the heap
+    /// need not be resolved again.
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -3131,7 +3134,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -4643,11 +4646,38 @@ impl State {
         }
     }
 
+    /// `LARP_FAST_HEAP_TABLES=1` enables the early `(list.id(), heaps)`
+    /// cache check in `heap_buffers` and `view_shifts` (default: off until an
+    /// in-game A/B proves it: the early hit trusts the cached address for the
+    /// same `(list, heaps)`, and upstream's ABA guard `view_heap_id` has no
+    /// local equivalent yet).
+    #[inline]
+    fn fast_heap_tables() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_FAST_HEAP_TABLES")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+    }
+
+    /// Whether `cached` answers a draw from list `id` with `heaps` bound
+    /// without resolving the heap again: the same list, the same heaps and a
+    /// table address (zero is no answer). [`State::fast_heap_tables`] turns it
+    /// off.
+    #[inline]
+    fn heap_table_hit(cached: (u64, [usize; 2], u64), id: u64, heaps: [usize; 2]) -> bool {
+        cached.0 == id && cached.1 == heaps && cached.2 != 0
+    }
+
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if Self::fast_heap_tables() && Self::heap_table_hit(self.heap_tables[1], id, self.heaps) {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -4656,7 +4686,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -4683,6 +4713,10 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if Self::fast_heap_tables() && Self::heap_table_hit(self.heap_tables[0], id, self.heaps) {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -4691,7 +4725,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
@@ -9035,6 +9069,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_heap_table_answers_only_for_its_own_list_heaps_and_address() {
+        let heaps = [11, 0];
+        let cached = (7, heaps, 0x1000);
+        assert!(State::heap_table_hit(cached, 7, heaps));
+        assert!(!State::heap_table_hit(cached, 8, heaps), "another list");
+        assert!(!State::heap_table_hit(cached, 7, [12, 0]), "another heap");
+        assert!(!State::heap_table_hit((7, heaps, 0), 7, heaps), "no table address yet");
+    }
 
     #[test]
     fn complete_binding_after_a_missing_target_must_refresh_the_gbuffer() {
