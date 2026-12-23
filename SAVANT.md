@@ -111,6 +111,13 @@ only to our engine.
 | `fd50b11` | mips steps 3-4: `short_of_room` variant 3a (`mips.rs:2119`, `limit == 0 \|\| kept_bytes + adding > limit` - this lineage has no `pressure_need`/`Room`, so 3b would exceed steps 3-4), `has_usable_finer` (`:2102`), `drop_coarser_kept` (`:2159`), `enter_at` (`:2132`), `release_at` (`:2210`); copy/descriptor/store critical section and trim order unchanged | red: `E0599` no method `short_of_room`, then a stubbed `drop_coarser_kept` assertion `!store.by_name.contains_key(&coarse_kept)`; green mips 32 passed (lead re-verified), full suite 695; **needs an in-game corruption + VRAM check** (fast-drive scene, kept-mips and cardmem lines, pressure case - `impl-mips-content-index-2.md`) |
 | `deadd80` | RR patch 1B (`plan-rr-fixes.md`): a sanitized HDR colour copy for DLSSD - `rr/convert.rs` `clean_hdr` HLSL (`:141`, mirrors lmb `mask_combine.rs:77-80`), the `flags & 4u` clamped copy (`:168`), `sanitize_color_format` (`:272`), VIEWS 11->12 (`:285`), colour UAV at descriptor 11; `rr.rs` `color_sanitize()` (`:399`, `LARP_RR_SANITIZE_COLOR`) wired through the convert path (`:619`); NGX Color binds the copy when present (`dlss.rs:1857-1858`) | **default OFF** (shader root-constant bit 2, not a define); red: `the_colour_copy_to_dlssd_is_sanitized` failed (no `if ((flags & 4u) != 0u) {` in the shader); green `rr::` 33 passed, 1 ignored (lead re-verified), full suite 695 on the agent run (one unrelated mips flake passed on rerun); unit tests cannot run HLSL; in-game E1d (`LARP_RR_SANITIZE_COLOR=1`) after E6 localizes which layer is white |
 | `bfcb7d7` | size-bounded prune of the on-disk caches (`stab-disk-growth.md`): new `larp-pipeline/src/prune.rs` - `plan` (`:89`) takes whole files oldest-first by mtime until under budget, stops at the first entry modified at/after run start and skips `in_use`; `prune` (`:124`) walks the dir, keeps files another process holds, cleans empty shard dirs, returns before/after/removed/kept; wired into `shader_cache.rs:83-84` (`Store::open` -> `prune_dir`) and `blobs.rs:66-68` (`use_pipeline_cache` -> `prune_cache`, blobs + `created-*`); caps `LARP_SHADER_CACHE_MB` (default 2048, `prune.rs:32`) and `LARP_PIPELINE_CACHE_MB` (default 4096, `:37`); 0 empties older entries, unset/empty/non-numeric falls back | red: with `plan` stubbed no-op, 8 prune tests failed; green larp-pipeline 31/31, larp-gpu prune 3/3 (lead re-verified); **at the defaults nothing is pruned today** (798 MB shaders, 713 MB pipelines, `stab-disk-growth.md:44-50`) - the caps bound future growth only; the dstorage store stays separately capped (`LARP_DSTORAGE_CACHE_GB`) |
+| `ff03898` | `sources()` listed every compiled shader source but `emit/const_fold.rs` (`lib.rs:48`; compiled `emit/mod.rs:108`, re-exported `:109`) | red: `sources_holds_every_source_but_the_data_entries_once` (`tests/sources.rs:58`, assertion `:95`) printed "add to larp_shader::sources: emit/const_fold.rs"; fix is `include_str!` at `lib.rs:60`; green: sources 2 passed, larp-shader 197 unit passed (only the known `llvm_names` corpus test fails - external corpus absent); missing since `c3e0a2d` |
+| `3e51f96` | mips content-index steps 5-6: `COARSER_RETIRED = 55`, `COUNTS = 56` (`mips.rs:3874-3875`, appended after `LANDING_US` - upstream's 44 is our `EARLY_MADE` `:3863`), added at both upstream sites (`:2191` `drop_coarser_kept`, `:2229` `release_at`), stats line after `SUPERSEDED` (`:3988`, `:4001`); seeded random test `:4694`, ignored benchmark `:4759-4847`, counter test `:4849` | red: `E0425` cannot find `COARSER_RETIRED` at the three reads; green: mips 34 passed, 1 ignored, full crate 697 passed, 22 ignored; upstream's ignored benchmark was latently broken (its target is never seeded, so the indexed path early-returns) - fixed here, 6.85x in debug; **the counter increments need the `diagnostics` feature**, so the committed test pins only the index/`COUNTS` wiring; **in-game corruption/VRAM check (step 4) still outstanding** |
+| `e6e9d6a` | buffered read opens (`LARP_FILES_BUFFERED`): inline `opens` module in `files.rs:259-402` (`NO_BUFFERING`/`RANDOM_ACCESS`/`SEQUENTIAL_SCAN`, `buffered()`, `flags_for()`), wired into `CreateFileW` (`:404-461`), `CreateFileA` (`:463-521`, wide twin and ANSI), `CreateFile2` (`:523-576`, flags read only for the exact extended-struct size); `dstorage.rs:140-148` opens via `open_w_as_given` so DirectStorage's random-access handles keep their flags | red: `only_reads_lose_no_buffering_and_only_with_the_switch` failed left `0x6000_0080` right `0x4800_0080` (`files.rs:368`); green: files 4 passed, broader file filter 6; **pure logic tests only - the OS-cache effect needs a game run with and without the switch** |
+| `cbdeaba` | D16 depth-bias scaling (`D16_S8`): `title_bias`/`d16` on `GraphicsState` with defaults, `D16_S8 = 118`, `d16_bias` = `saturating_mul(256)`, `d16_bias_on` (`LARP_D16_BIAS` kill switch), `scale_bias()`; the kind-10 (rasterizer) and kind-16 (depth format) read arms rescale from the saved title bias in either stream order | red: both plan tests failed to compile (8 errors - the symbols were absent); green: pipeline 84 passed, full crate 700 passed, 22 ignored; **in-game check pending**: night headlight shadow edges, `LARP_D16_BIAS=0` vs unset (expect the ripples to go and the shadow to stay attached) |
+| `8fc888c` | internal SSA/type verifier (`emit/bitcode/verify.rs`, 708 lines): `Module::verify` checks ranges, unique placement, dominance, phi placement/preds/edge availability and per-opcode types, adapted to our model (no `Half`/`Vector` arms, no `nuw`/`nsw`, no `FpTrunc`/`FpExt`) | wired at `bitcode.rs:14`, `lib.rs:59`, `opt.rs:773`, `shader.rs:1219,1222`, **behind `LARP_VERIFY` (default off)**; red: `E0599` no method `verify`; green: 26/26 verifier tests, lib 223 passed, conformance 3 passed with `LARP_VERIFY=1` on real shaders, no panic - a correctness net, not a runtime change |
+| `70fbe74` | ownerless views get a second chance: `asked_again: Vec<u64>` on `Views` (`descriptor.rs:545-549`, init `:564`), `entry_kept` (`:913`) sets the bit on an ownerless hit, `keep_ownerless` (`:955`) makes room by popping the front and requeuing it when its generation is current and its bit is set (clearing the bit, else freeing it), so each entry is passed over at most once per ask | red: assertion failed `views.index.contains_key(&a)` (`descriptor.rs:2197`); green: descriptor 34 passed, 2 ignored; **capacity unchanged** - ours stays 2^20; upstream's 2^21 with `LARP_OWNERLESS_VIEWS` is proposed in the report, not changed here |
+| `e9882eb` | out-of-process minidump (`crash_dump.rs`, port of larpcity `6cc38b1`'s 2558-line module with a local Wine probe): prepared at log setup, written from `report_unhandled`; hidden `CrashDump` subcommand intercepted in `apps/larp/src/main.rs` before logging/allocator/D3D12; two `windows-sys` features, no new crates | red: the MDMP-writer test failed against a stub; green: larp-loader 74 passed (the first run had one flake that did not reproduce), including a deliberate-crash child leaving a `0xC0000005` MDMP dump; the hidden subcommand smoke test prints only `no pid=` and exits 87, proving interception; **small dumps only** - `MiniDumpWithFullMemory` is never used at this disk size; the out-of-process helper path rests on upstream's two green tests, and a real game crash has not produced a dump yet |
 
 ## Upstream adoption (larp-more-better v0.8.1)
 
@@ -209,10 +216,11 @@ moved both ways and stay inside the run-to-run spread.
 
 - **Disk headroom - gates every in-game check below**: C: was at ~1.08 GB free at round 8, was
   reclaimed to **~16.8 GB** (`savant-log.md:352` - cargo registry+git, pip cache, stale audit
-  dirs, `target\debug\incremental` 7.9 GB, compiled deps kept), and now reads **~9.3 GB free**
-  (`Get-Volume`: 9,952,333,824 B remaining of 510,945,914,880 this tick; the survey measured
-  9.2 GB, `stab-disk-growth.md:11`) - the reclaimed space has been consumed again by builds and
-  run caches. The pagefile is fixed at 16 GB, so free disk directly caps commit headroom
+  dirs, `target\debug\incremental` 7.9 GB, compiled deps kept), then to **18.6 GB** by the
+  approved cleanup on 2026-12-23 - `target` and the capture removed, **every shader cache kept by
+  request** (`savant-log.md:398`, `:407`) - and now reads **~9.6 GB free** (`Get-Volume` this
+  tick: 9,562,877,952 B remaining of 510,945,914,880): the five builds after the cleanup consumed
+  it again. The pagefile is fixed at 16 GB, so free disk directly caps commit headroom
   (`angle-disk-pressure.md:8`, `:26-34`). Disk-full is a proven failure cause, not a flake:
   `pipeline::created` failed 10/10 with `Os error 112 StorageFull` at 0 GB and passed 0/10 after
   reclaim (`shadder-ledger.md:242-246`); failed legs also collapsed to ~29 MB free, and
@@ -297,13 +305,26 @@ moved both ways and stay inside the run-to-run spread.
   `impl-mips-resume.md`, `impl-shim-mipstats.md`).
 - **Mips content index** (scout round 8, rank 2; `scout-round8.md:68-83`): upstream LarpCity
   `576de5a` retires coarser kept mip sets first when the store is short of room (`ContentIndex`,
-  `has_finer`, `pressure_need`, `short_of_room`, `drop_coarser_kept`, `COARSER_RETIRED`).
-  **Steps 1-4 are ported** - `aebe2e1` (Store + `ContentIndex`) and `fd50b11` (`short_of_room`
-  variant 3a, `has_usable_finer`, `drop_coarser_kept`, `enter_at`/`release_at`). Still open:
-  steps 5-6 (`COARSER_RETIRED = 55` and the remaining tests) and the **in-game corruption + VRAM
-  check** - unit tests cannot see a wrongly retired mip. This lineage has no
-  `pressure_need`/`Room`/`drop_reason`, so only variant 3a exists and its cost is less eager
-  retirement under card pressure only (`impl-mips-content-index-2.md`).
+  `has_finer`, `short_of_room`, `drop_coarser_kept`, `COARSER_RETIRED`). **Steps 1-6 are ported** -
+  `aebe2e1` (Store + `ContentIndex`), `fd50b11` (`short_of_room` variant 3a, `has_usable_finer`,
+  `drop_coarser_kept`, `enter_at`/`release_at`), `3e51f96` (`COARSER_RETIRED = 55`, `COUNTS = 56`,
+  `mips.rs:3874-3875`, remaining tests). The audit (`challenge-mips-port.md`) finds the port
+  **faithful** to `576de5a`: `has_usable_finer`, `drop_coarser_kept`, `release_at`, `enter_at`,
+  `ContentIndex` and `remove_entry` are line-for-line equivalent apart from the dropped `deferred`
+  push (`:18-31`, `:49-59`). Still open:
+  (a) the **in-game corruption + VRAM check** - unit tests cannot see a wrongly retired mip; watch
+  `kept_bytes`, the cardmem VRAM line and visible corruption on the fast-drive scene (`:65-88`);
+  (b) four upstream index-sync tests are absent (T2-T5, `:38-41`) - SUSPECT, undocumented, so an
+  index desync in the replacement/eviction/handle-mismatch/unmade paths would only show in-game as
+  a missed retirement (VRAM), not corruption;
+  (c) `trim` keeps a stale `limit` while nothing is kept (P13, pre-existing `e138276`, `:30`);
+  (d) `drop_named` pushes `going` without upstream's `leaving()` guard (P12, pre-existing
+  `e138276`, `:29`) - it weakens VRAM accounting, so a VRAM delta cannot be attributed to #421
+  alone;
+  (e) `COARSER_RETIRED` reads 0 in a default build - the counter needs the `diagnostics` feature
+  (`:47`).
+  This lineage has no `pressure_need`/`Room`/`drop_reason`, so only variant 3a exists and its cost
+  is less eager retirement under card pressure only (`impl-mips-content-index-2.md`).
 - **D3D12MA retiring-block priority** (scout round 8, rank 3; `scout-round8.md:85-96`): upstream
   LarpCity `7d35287` makes `BlockVector::AllocatePage` scan by priority (3 draining, 1 wholly
   retiring, 2 empty, 0 ordinary) so a wholly retiring block is not refilled ahead of an occupied
@@ -317,6 +338,33 @@ moved both ways and stay inside the run-to-run spread.
   (`impl-framewarp-field.md`).
 - **Screen-pass split** (`13ef259`): `LARP_SPLIT_SCREEN_PASSES` is default OFF; in-game A/B pending
   (`patch-unread-indirect.md`).
+- **Backlog plan** (`plan-backlog.md`): the master dependency-ordered plan, five phases - Phase 0
+  verifies what already landed (mips 0.1, RR 0.2-0.3, mips 0.4, PTLAS 0.5, flakes 0.6; `:45-78`),
+  Phase 1 correctness (D16, verifier; `:82-93`), Phase 2 cheap high-value (`:97-143`), Phase 3
+  architectural tracks A-E (`:147-234`), Phase 4 in-game only G1-G9 (`:238-257`). Its first five
+  handoffs - D16, verifier, crash dump, ownerless views, buffered opens - are all landed
+  (`cbdeaba`, `8fc888c`, `e9882eb`, `70fbe74`, `e6e9d6a`); the next planned batch is the audio
+  cluster (2.6), stall watchdog (2.9), pipeline-wait/heap-table/list-recycle (2.7), texture-at
+  cache + copy memo (2.8), then descriptor `v2_fast` (A1) (`:274`). Every fps/prep number in
+  Phase 3 is an estimate from code reading unless tagged measured (`:318`).
+- **Vodka 0.9.0 submission work** (`plan-vodka-submission.md`): `ReleaseQueue` is the best
+  candidate (bounded backlog + `larp-release` thread; our `drop_retired` destroys COM objects
+  inline on the calling thread, `host.rs:1112-1123`; `:178-193`); `EarlyLarge` is portable in a
+  reduced chunk-granular form (`:40-67`); `AdaptiveShed`, `TailBoost`, `priority_hold` and the
+  background phase are blocked on vodka-only infrastructure (StreamPressure bus, worker cap,
+  priority donation, LPT exec hook; `:69-135`).
+- **Two-way take/give matrices**: `takegive-lmb.md` (lmb v0.8.1), `takegive-vodka.md` (vodka
+  v0.9.0), `takegive-larpcity.md` (LarpCity `6cc38b1`, a day-old snapshot). They feed the
+  backlog, not new commitments. Highest-ranked TAKEs still open: lmb - TLS guard elision,
+  descriptor `v2_fast`, mip level-set recovery (`takegive-lmb.md:62-77`); vodka - adaptive
+  submission, upload prelude/parking/release queue, sharded heapfeed stripes
+  (`takegive-vodka.md:134-138`); LarpCity - `mvfg.rs`+`mfg.rs`, `bink.rs`, `frame_batch_take.rs`
+  (its rank 1, `crash_dump.rs`, is now `e9882eb`; `takegive-larpcity.md:234-246`).
+- **In-game checks added this round (none run - disk is the gate)**: D16 night headlight shadow
+  edges (`cbdeaba`); buffered opens with and without `LARP_FILES_BUFFERED` (`e6e9d6a`); ownerless
+  views over a long session (`70fbe74`); a real crash producing a small dump (`e9882eb`); mips
+  corruption/VRAM (`3e51f96`, `challenge-mips-port.md`). The verifier (`8fc888c`) is default off
+  (`LARP_VERIFY`) and is a test-time net, not an in-game knob.
 - **TTPF recompression** (`ttpf-compression-study.md`): research only - no file in the install was
   opened for writing and no build was run. The 57 `.ttpf` files (57.9 GiB) are already BCn-compressed
   mips in per-mip zlib streams; Rockstar's streams are ~2% tighter than stock zlib 9, and Zopfli
