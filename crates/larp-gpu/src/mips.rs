@@ -1391,10 +1391,30 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
     assert_eq!(burst_workers(64), 3);
 }
 
+/// `LARP_MIPS_PRECREATE` (default ON, read once): make a change's host
+/// texture ahead of the drain that needs it, on the maker thread, rather
+/// than synchronously on `Host::mips_send`'s thread. Off for an A/B run.
+fn mips_precreate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_precreate_flag(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref());
+        if !on {
+            tracing::info!("mip textures: not made ahead (LARP_MIPS_PRECREATE)");
+        }
+        on
+    })
+}
+
+fn parse_precreate_flag(value: Option<&str>) -> bool {
+    value
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
 /// Has `hosted`'s host texture made ahead of the drain that records its
 /// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
 fn made_ahead(hosted: &Arc<Hosted>) {
-    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+    if !mips_precreate_enabled() || hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
@@ -4163,6 +4183,22 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+}
+
+#[cfg(test)]
+mod precreate_tests {
+    use super::parse_precreate_flag;
+
+    #[test]
+    fn mips_precreate_flag_defaults_on_and_respects_disable() {
+        assert!(parse_precreate_flag(None));
+        assert!(parse_precreate_flag(Some("1")));
+        assert!(parse_precreate_flag(Some("true")));
+        assert!(!parse_precreate_flag(Some("0")));
+        assert!(!parse_precreate_flag(Some(" false ")));
+        assert!(!parse_precreate_flag(Some("OFF")));
+        assert!(!parse_precreate_flag(Some("no")));
     }
 }
 
