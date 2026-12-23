@@ -11,6 +11,7 @@ pub mod dxbc;
 pub mod dxil;
 pub mod emit;
 pub mod gfx10;
+pub mod hostmath;
 pub mod io;
 pub mod ir;
 pub mod native;
@@ -86,6 +87,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
         include_str!("gfx10/sp3.rs"),
+        include_str!("hostmath.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),
         include_str!("lib.rs"),
