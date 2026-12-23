@@ -99,6 +99,9 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
+/// Fold a dense compare cascade over a small `i32` domain into one constant
+/// lookup table. Off by default: not part of [`MODULE`] or [`ALL`].
+pub const CASCADE: u32 = 16384;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
@@ -736,6 +739,9 @@ impl Module {
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
             self.fold_simple_diamonds();
+        }
+        if passes & CASCADE != 0 && !self.blocks.is_empty() && self.pass_compare_cascade_lut() {
+            self.simplify_cfg(None);
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             self.retype_float_joins();
@@ -8091,6 +8097,859 @@ impl Module {
             }
         }
     }
+
+    /// Compare-cascade to constant lookup table (see [`CASCADE`]): a dense
+    /// small-domain (`0..N`, `N <= 64`) chain of `icmp eq/ne key, K` choosing
+    /// between `i32` constants - a CFG `phi` chain or a linearized `select`
+    /// chain - becomes one `constant_global [N x i32]` read by a
+    /// bounds-clamped `gep`+`load`+`select`. Bit-exact over the whole `i32`
+    /// domain: entries are computed for every key in `0..N`, and any other
+    /// key keeps the cascade's own default (the LUT read is clamped to 0 and
+    /// its result discarded by the range select).
+    fn pass_compare_cascade_lut(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut lut_cache: HashMap<Vec<u32>, V> = HashMap::default();
+        let mut lut_seq: u32 = 0;
+        changed |= self.fold_cfg_compare_cascades(&mut lut_cache, &mut lut_seq);
+        changed |= self.fold_select_compare_cascades(&mut lut_cache, &mut lut_seq);
+        changed
+    }
+
+    fn get_or_make_lut(
+        &mut self,
+        table: &[u32],
+        cache: &mut HashMap<Vec<u32>, V>,
+        seq: &mut u32,
+    ) -> V {
+        if let Some(&gv) = cache.get(table) {
+            return gv;
+        }
+        let i32t = self.int(32);
+        let elems: Vec<V> = table.iter().map(|&w| self.i32(w)).collect();
+        let arr = self.array(table.len() as u32, i32t);
+        let init = self.aggregate(arr, &elems);
+        let mut name = format!("lut.{}", *seq);
+        while self.globals.iter().any(|g| g.name == name) {
+            *seq += 1;
+            name = format!("lut.{}", *seq);
+        }
+        *seq += 1;
+        let gv = self.constant_global(&name, init);
+        cache.insert(table.to_vec(), gv);
+        gv
+    }
+
+    /// Replace every use of instruction `old_id` (instructions, phis and
+    /// branch conditions) with `new_v`.
+    fn replace_inst_uses(&mut self, old_id: u32, new_v: V) {
+        let old_v = V::Inst(old_id);
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| if v == old_v { new_v } else { v });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, _, _)) = &mut blk.term
+                && *c == old_v
+            {
+                *c = new_v;
+            }
+        }
+    }
+
+    fn is_i32_ty(&self, ty: Ty) -> bool {
+        matches!(self.types.get(ty.0 as usize), Some(TypeDef::Int(32)))
+    }
+
+    fn is_i1_ty(&self, ty: Ty) -> bool {
+        matches!(self.types.get(ty.0 as usize), Some(TypeDef::Int(1)))
+    }
+
+    /// `Cmp(EQ|NE, key, K)` with `K` in `0..64`: the key and case, and
+    /// whether the comparison is `eq`.
+    fn cmp_key_eq_ne(&self, v: V) -> Option<(V, u32, bool)> {
+        let V::Inst(id) = v else { return None };
+        let Op::Cmp(p, a, b) = self.insts[id as usize].op else {
+            return None;
+        };
+        let is_eq = match p {
+            pred::EQ => true,
+            pred::NE => false,
+            _ => return None,
+        };
+        if !self.is_i32_ty(self.type_of(a)) {
+            return None;
+        }
+        if let Some(k) = self.int_value(a)
+            && (0..64).contains(&k)
+        {
+            Some((b, k as u32, is_eq))
+        } else if let Some(k) = self.int_value(b)
+            && (0..64).contains(&k)
+        {
+            Some((a, k as u32, is_eq))
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate a pure `i1`/`i32` expression built from
+    /// `Cmp(EQ|NE, key, K)`, `Bin(And|Or|Xor)`, `Select` and constants for
+    /// one key. Returns `Some(val)`; `k_val == u32::MAX` asks for the value
+    /// on any key that matches no case (the sentinel `u64::MAX` marks
+    /// `fallback_v`).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pure_key_expr(
+        &self,
+        v: V,
+        key: V,
+        k_val: u32,
+        ext_bools: &[V],
+        b_mask: u32,
+        fallback_v: Option<V>,
+        memo: &mut HashMap<u32, Option<u64>>,
+        depth: u16,
+    ) -> Option<u64> {
+        if let Some(c) = self.int_value(v) {
+            return Some((c as u32) as u64);
+        }
+        if fallback_v == Some(v) {
+            return Some(u64::MAX);
+        }
+        if let Some(pos) = ext_bools.iter().position(|&eb| eb == v) {
+            return Some(((b_mask >> pos) & 1) as u64);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(id) = v else { return None };
+        if let Some(&cached) = memo.get(&id) {
+            return cached;
+        }
+        let res = match self.insts[id as usize].op {
+            Op::Cmp(..) => {
+                let (ek, ck, is_eq) = self.cmp_key_eq_ne(v)?;
+                if ek != key {
+                    None
+                } else {
+                    let eq = k_val == ck;
+                    Some(u64::from(if is_eq { eq } else { !eq }))
+                }
+            }
+            Op::Bin(op, a, b) if self.is_i1_ty(self.insts[id as usize].ty) => {
+                let va = self.eval_pure_key_expr(
+                    a,
+                    key,
+                    k_val,
+                    ext_bools,
+                    b_mask,
+                    fallback_v,
+                    memo,
+                    depth - 1,
+                )?;
+                let vb = self.eval_pure_key_expr(
+                    b,
+                    key,
+                    k_val,
+                    ext_bools,
+                    b_mask,
+                    fallback_v,
+                    memo,
+                    depth - 1,
+                )?;
+                let (ba, bb) = (va != 0, vb != 0);
+                let out = match op {
+                    Bin::And => ba && bb,
+                    Bin::Or => ba || bb,
+                    Bin::Xor => ba ^ bb,
+                    _ => return None,
+                };
+                Some(u64::from(out))
+            }
+            Op::Select(c, t, f) => {
+                let vc = self.eval_pure_key_expr(
+                    c,
+                    key,
+                    k_val,
+                    ext_bools,
+                    b_mask,
+                    fallback_v,
+                    memo,
+                    depth - 1,
+                )?;
+                if vc != 0 {
+                    self.eval_pure_key_expr(
+                        t,
+                        key,
+                        k_val,
+                        ext_bools,
+                        b_mask,
+                        fallback_v,
+                        memo,
+                        depth - 1,
+                    )
+                } else {
+                    self.eval_pure_key_expr(
+                        f,
+                        key,
+                        k_val,
+                        ext_bools,
+                        b_mask,
+                        fallback_v,
+                        memo,
+                        depth - 1,
+                    )
+                }
+            }
+            _ => None,
+        };
+        memo.insert(id, res);
+        res
+    }
+
+    /// Collect every `Cmp(EQ|NE, key, K)` case referenced by the pure
+    /// expression `v`.
+    fn collect_expr_keys(
+        &self,
+        v: V,
+        key: V,
+        out: &mut Vec<u32>,
+        seen: &mut HashSet<u32>,
+        depth: u8,
+    ) -> bool {
+        if self.int_value(v).is_some() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(id) = v else { return false };
+        if !seen.insert(id) {
+            return true;
+        }
+        match self.insts[id as usize].op {
+            Op::Cmp(..) => {
+                if let Some((ek, ck, _)) = self.cmp_key_eq_ne(v)
+                    && ek == key
+                {
+                    out.push(ck);
+                    true
+                } else {
+                    false
+                }
+            }
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b)
+                if self.is_i1_ty(self.insts[id as usize].ty) =>
+            {
+                self.collect_expr_keys(a, key, out, seen, depth - 1)
+                    && self.collect_expr_keys(b, key, out, seen, depth - 1)
+            }
+            Op::Select(c, t, f) => {
+                self.collect_expr_keys(c, key, out, seen, depth - 1)
+                    && self.collect_expr_keys(t, key, out, seen, depth - 1)
+                    && self.collect_expr_keys(f, key, out, seen, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn fold_cfg_compare_cascades(
+        &mut self,
+        lut_cache: &mut HashMap<Vec<u32>, V>,
+        lut_seq: &mut u32,
+    ) -> bool {
+        let nb = self.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            match blk.term {
+                Some(Term::Br(t)) => preds[t].push(b),
+                Some(Term::CondBr(_, t, f)) => {
+                    preds[t].push(b);
+                    if f != t {
+                        preds[f].push(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Which block defined each instruction: a value defined in a block
+        // the fold bypasses must not escape.
+        let mut inst_block: Vec<Option<usize>> = vec![None; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in &blk.phis {
+                inst_block[id as usize] = Some(b);
+            }
+            for &id in &blk.body {
+                inst_block[id as usize] = Some(b);
+            }
+        }
+        let mut changed = false;
+        let mut visited_heads: HashSet<usize> = HashSet::default();
+
+        for head in 0..nb {
+            if visited_heads.contains(&head) {
+                continue;
+            }
+            let Some(Term::CondBr(c0, t0, f0)) = self.blocks[head].term else {
+                continue;
+            };
+            let Some((key, k0, eq0)) = self.cmp_key_eq_ne(c0) else {
+                continue;
+            };
+
+            // The join is the first matched arm, through an empty trampoline.
+            let (m0, n0) = if eq0 { (t0, f0) } else { (f0, t0) };
+            let is_empty_tramp = |b: usize| -> Option<usize> {
+                let blk = &self.blocks[b];
+                if blk.phis.is_empty() && blk.body.is_empty() && preds[b].len() == 1 {
+                    if let Some(Term::Br(dst)) = blk.term {
+                        return Some(dst);
+                    }
+                }
+                None
+            };
+            let (join, first_pred) = if let Some(dst) = is_empty_tramp(m0) {
+                (dst, m0)
+            } else {
+                (m0, head)
+            };
+            if self.blocks[join].phis.len() != 1 {
+                continue;
+            }
+            let phi_id = self.blocks[join].phis[0];
+            if !self.is_i32_ty(self.insts[phi_id as usize].ty) {
+                continue;
+            }
+            let Op::Phi(ref inc_vec) = self.insts[phi_id as usize].op else {
+                continue;
+            };
+            if inc_vec.len() < 6 {
+                continue;
+            }
+            let inc_map: HashMap<usize, V> = inc_vec.iter().map(|&(v, b)| (b, v)).collect();
+            let Some(&first_val) = inc_map.get(&first_pred) else {
+                continue;
+            };
+            let Some(first_c) = self.int_value(first_val) else {
+                continue;
+            };
+
+            // Walk the compare chain from `n0`.
+            let mut cases: Vec<(u32, u32)> = vec![(k0, first_c as u32)];
+            let mut chain_exit_preds: HashSet<usize> = HashSet::default();
+            chain_exit_preds.insert(first_pred);
+            let mut bypass_blocks: HashSet<usize> = HashSet::default();
+            if first_pred != head {
+                bypass_blocks.insert(first_pred);
+            }
+
+            let mut cur = n0;
+            let mut tail_val: Option<V> = None;
+            let mut ok = true;
+            let mut steps = 0usize;
+            while steps < 64 {
+                steps += 1;
+                if cur == join {
+                    ok = false;
+                    break;
+                }
+                if preds[cur].len() != 1 || !self.blocks[cur].phis.is_empty() {
+                    ok = false;
+                    break;
+                }
+                bypass_blocks.insert(cur);
+                match self.blocks[cur].term {
+                    Some(Term::Br(dst)) if dst == join => {
+                        if let Some(&tv) = inc_map.get(&cur) {
+                            chain_exit_preds.insert(cur);
+                            tail_val = Some(tv);
+                        } else {
+                            ok = false;
+                        }
+                        break;
+                    }
+                    Some(Term::CondBr(ci, ti, fi)) => {
+                        if let Some((ki_v, ki, eqi)) = self.cmp_key_eq_ne(ci)
+                            && ki_v == key
+                            && self.blocks[cur].body.len() == 1
+                            && V::Inst(self.blocks[cur].body[0]) == ci
+                        {
+                            let (mi, ni) = if eqi { (ti, fi) } else { (fi, ti) };
+                            let pred_for_join = if mi == join {
+                                cur
+                            } else if is_empty_tramp(mi) == Some(join) {
+                                bypass_blocks.insert(mi);
+                                mi
+                            } else {
+                                ok = false;
+                                break;
+                            };
+                            let Some(&mv) = inc_map.get(&pred_for_join) else {
+                                ok = false;
+                                break;
+                            };
+                            let Some(mc) = self.int_value(mv) else {
+                                ok = false;
+                                break;
+                            };
+                            cases.push((ki, mc as u32));
+                            chain_exit_preds.insert(pred_for_join);
+                            cur = ni;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || tail_val.is_none() || cases.len() < 6 {
+                continue;
+            }
+            let tail_v = tail_val.unwrap();
+
+            let mut tail_keys: Vec<u32> = Vec::new();
+            let mut key_seen: HashSet<u32> = HashSet::default();
+            if !self.collect_expr_keys(tail_v, key, &mut tail_keys, &mut key_seen, 32) {
+                continue;
+            }
+            // Blocks the fold bypasses hold only pure arithmetic and no
+            // value they define escapes (other than the join phi).
+            let mut pure_bypass = true;
+            for &bb in &bypass_blocks {
+                for &id in &self.blocks[bb].body {
+                    if !matches!(
+                        self.insts[id as usize].op,
+                        Op::Cmp(..) | Op::Bin(..) | Op::Select(..)
+                    ) {
+                        pure_bypass = false;
+                        break;
+                    }
+                }
+                if !pure_bypass {
+                    break;
+                }
+            }
+            if !pure_bypass {
+                continue;
+            }
+            let mut escapes = false;
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if bypass_blocks.contains(&b) {
+                    continue;
+                }
+                for &id in blk.phis.iter().chain(blk.body.iter()) {
+                    if id == phi_id {
+                        continue;
+                    }
+                    let mut hit = false;
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v
+                            && inst_block
+                                .get(u as usize)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|ub| bypass_blocks.contains(&ub))
+                        {
+                            hit = true;
+                        }
+                    });
+                    if hit {
+                        escapes = true;
+                        break;
+                    }
+                }
+                if let Some(Term::CondBr(c, _, _)) = blk.term
+                    && matches!(c, V::Inst(u) if inst_block.get(u as usize).copied().flatten().is_some_and(|ub| bypass_blocks.contains(&ub)))
+                {
+                    escapes = true;
+                }
+                if escapes {
+                    break;
+                }
+            }
+            if escapes {
+                continue;
+            }
+
+            // Table over [0..=max_k], max_k < 64.
+            let max_k = cases
+                .iter()
+                .map(|&(k, _)| k)
+                .chain(tail_keys.iter().copied())
+                .max()
+                .unwrap_or(0);
+            if max_k >= 64 {
+                continue;
+            }
+            let n_entries = (max_k + 1) as usize;
+            let mut eval_memo = HashMap::default();
+            let Some(def_raw) =
+                self.eval_pure_key_expr(tail_v, key, u32::MAX, &[], 0, None, &mut eval_memo, 32)
+            else {
+                continue;
+            };
+            if def_raw == u64::MAX {
+                continue;
+            }
+            let default_val = def_raw as u32;
+            let mut table = vec![default_val; n_entries];
+            let mut table_ok = true;
+            for k in 0..n_entries as u32 {
+                // First matching case in chain order wins; otherwise the
+                // tail expression evaluated at this key.
+                if let Some(&(_, cv)) = cases.iter().find(|&&(ck, _)| ck == k) {
+                    table[k as usize] = cv;
+                } else {
+                    eval_memo.clear();
+                    if let Some(tv) =
+                        self.eval_pure_key_expr(tail_v, key, k, &[], 0, None, &mut eval_memo, 32)
+                        && tv != u64::MAX
+                    {
+                        table[k as usize] = tv as u32;
+                    } else {
+                        table_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !table_ok {
+                continue;
+            }
+
+            // Emit the lookup at the end of `head` and go straight to `join`.
+            let gv = self.get_or_make_lut(&table, lut_cache, lut_seq);
+            let n_const = self.i32(n_entries as u32);
+            let zero = self.i32(0);
+            let def_c = self.i32(default_val);
+            let in_range = self.cmp(head, pred::IULT, key, n_const);
+            let idx = self.select(head, in_range, key, zero);
+            let ptr = self.element(head, gv, idx);
+            let loaded = self.load(head, ptr);
+            let res = self.select(head, in_range, loaded, def_c);
+            self.blocks[head].term = Some(Term::Br(join));
+
+            let remaining: Vec<(V, usize)> = if let Op::Phi(inc) = &self.insts[phi_id as usize].op
+            {
+                inc.iter()
+                    .copied()
+                    .filter(|&(_, pb)| !chain_exit_preds.contains(&pb))
+                    .collect()
+            } else {
+                unreachable!()
+            };
+            if remaining.is_empty() {
+                self.blocks[join].phis.clear();
+                self.replace_inst_uses(phi_id, res);
+            } else {
+                let mut new_inc = remaining;
+                new_inc.push((res, head));
+                self.insts[phi_id as usize].op = Op::Phi(new_inc);
+            }
+            visited_heads.insert(head);
+            for &bb in &bypass_blocks {
+                visited_heads.insert(bb);
+                self.blocks[bb].body.clear();
+                self.blocks[bb].term = None;
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn fold_select_compare_cascades(
+        &mut self,
+        lut_cache: &mut HashMap<Vec<u32>, V>,
+        lut_seq: &mut u32,
+    ) -> bool {
+        let mut changed = false;
+        let nb = self.blocks.len();
+        for b in 0..nb {
+            // Maximal chains of `Select i32` instructions inside block `b`.
+            let body = self.blocks[b].body.clone();
+            let in_block: HashSet<u32> = body.iter().copied().collect();
+            // Instructions already subsumed by a folded cascade, so folding
+            // a maximal cascade does not let a downstream select hide its
+            // root.
+            let mut folded_insts: HashSet<u32> = HashSet::default();
+            for &root_id in body.iter().rev() {
+                if folded_insts.contains(&root_id)
+                    || !self.is_i32_ty(self.insts[root_id as usize].ty)
+                {
+                    continue;
+                }
+                if !matches!(self.insts[root_id as usize].op, Op::Select(..)) {
+                    continue;
+                }
+                let mut sel_count = 0usize;
+                let mut stack = vec![root_id];
+                let mut seen_sel: HashSet<u32> = HashSet::default();
+                let mut key: Option<V> = None;
+                let mut keys: Vec<u32> = Vec::new();
+                let mut ext_bools: Vec<V> = Vec::new();
+                let mut fallback_v: Option<V> = None;
+                let mut valid = true;
+
+                while let Some(cur_id) = stack.pop() {
+                    if !seen_sel.insert(cur_id) {
+                        continue;
+                    }
+                    if seen_sel.len() > 1024 {
+                        valid = false;
+                        break;
+                    }
+                    match self.insts[cur_id as usize].op {
+                        Op::Select(c, t, f)
+                            if self.is_i32_ty(self.insts[cur_id as usize].ty) =>
+                        {
+                            sel_count += 1;
+                            if let V::Inst(ci) = c
+                                && in_block.contains(&ci)
+                            {
+                                stack.push(ci);
+                            } else if self.int_value(c).is_none() && !ext_bools.contains(&c) {
+                                ext_bools.push(c);
+                            }
+                            for arm in [t, f] {
+                                if self.int_value(arm).is_some() {
+                                    continue;
+                                }
+                                if let V::Inst(ai) = arm
+                                    && in_block.contains(&ai)
+                                    && matches!(self.insts[ai as usize].op, Op::Select(..))
+                                {
+                                    stack.push(ai);
+                                } else if fallback_v.is_none() || fallback_v == Some(arm) {
+                                    fallback_v = Some(arm);
+                                } else {
+                                    valid = false;
+                                }
+                            }
+                        }
+                        Op::Select(c, t, f)
+                            if self.is_i1_ty(self.insts[cur_id as usize].ty) =>
+                        {
+                            for op_v in [c, t, f] {
+                                if self.int_value(op_v).is_some() {
+                                    continue;
+                                }
+                                if let V::Inst(oi) = op_v
+                                    && in_block.contains(&oi)
+                                    && matches!(
+                                        self.insts[oi as usize].op,
+                                        Op::Cmp(..)
+                                            | Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _)
+                                            | Op::Select(..)
+                                    )
+                                {
+                                    stack.push(oi);
+                                } else if !ext_bools.contains(&op_v) {
+                                    ext_bools.push(op_v);
+                                }
+                            }
+                        }
+                        Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, bb)
+                            if self.is_i1_ty(self.insts[cur_id as usize].ty) =>
+                        {
+                            for op_v in [a, bb] {
+                                if self.int_value(op_v).is_some() {
+                                    continue;
+                                }
+                                if let V::Inst(oi) = op_v
+                                    && in_block.contains(&oi)
+                                    && matches!(
+                                        self.insts[oi as usize].op,
+                                        Op::Cmp(..)
+                                            | Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _)
+                                            | Op::Select(..)
+                                    )
+                                {
+                                    stack.push(oi);
+                                } else if !ext_bools.contains(&op_v) {
+                                    ext_bools.push(op_v);
+                                }
+                            }
+                        }
+                        Op::Cmp(..) => {
+                            if let Some((ek, ck, _)) = self.cmp_key_eq_ne(V::Inst(cur_id)) {
+                                match key {
+                                    None => key = Some(ek),
+                                    Some(k0) if k0 == ek => {}
+                                    _ => {
+                                        if !ext_bools.contains(&V::Inst(cur_id)) {
+                                            ext_bools.push(V::Inst(cur_id));
+                                        }
+                                        continue;
+                                    }
+                                }
+                                keys.push(ck);
+                            } else if !ext_bools.contains(&V::Inst(cur_id)) {
+                                ext_bools.push(V::Inst(cur_id));
+                            }
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if ext_bools.len() > 3 || !valid {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || sel_count < 6 || keys.len() < 6 {
+                    continue;
+                }
+                let Some(key_v) = key else { continue };
+                let max_k = keys.iter().copied().max().unwrap_or(0);
+                if max_k >= 64 {
+                    continue;
+                }
+                let n_entries = (max_k + 1) as usize;
+                let n_rows = 1usize << ext_bools.len();
+                let mut active_rows: Vec<usize> = Vec::new();
+                let mut active_table: Option<(Vec<u64>, u64)> = None;
+                let mut inactive_val: Option<u64> = None;
+                let mut eval_ok = true;
+                let mut memo = HashMap::default();
+
+                for row in 0..n_rows {
+                    let mut row_tbl = Vec::with_capacity(n_entries);
+                    for k in 0..n_entries as u32 {
+                        memo.clear();
+                        let Some(val) = self.eval_pure_key_expr(
+                            V::Inst(root_id),
+                            key_v,
+                            k,
+                            &ext_bools,
+                            row as u32,
+                            fallback_v,
+                            &mut memo,
+                            512,
+                        ) else {
+                            eval_ok = false;
+                            break;
+                        };
+                        row_tbl.push(val);
+                    }
+                    if !eval_ok {
+                        break;
+                    }
+                    memo.clear();
+                    let Some(other_val) = self.eval_pure_key_expr(
+                        V::Inst(root_id),
+                        key_v,
+                        u32::MAX,
+                        &ext_bools,
+                        row as u32,
+                        fallback_v,
+                        &mut memo,
+                        64,
+                    ) else {
+                        eval_ok = false;
+                        break;
+                    };
+                    let all_same = row_tbl.iter().all(|&x| x == other_val);
+                    if all_same {
+                        match inactive_val {
+                            None => inactive_val = Some(other_val),
+                            Some(iv) if iv == other_val => {}
+                            _ => {
+                                eval_ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        active_rows.push(row);
+                        match &active_table {
+                            None => active_table = Some((row_tbl, other_val)),
+                            Some((t0, o0)) if *t0 == row_tbl && *o0 == other_val => {}
+                            _ => {
+                                eval_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !eval_ok || active_rows.is_empty() {
+                    continue;
+                }
+                let (tbl_raw, other_raw) = active_table.unwrap();
+                // Every LUT entry must be a concrete constant, not the
+                // symbolic fallback.
+                if tbl_raw.iter().any(|&x| x == u64::MAX) {
+                    continue;
+                }
+                let table_u32: Vec<u32> = tbl_raw.iter().map(|&x| x as u32).collect();
+                let gv = self.get_or_make_lut(&table_u32, lut_cache, lut_seq);
+
+                // Insert right at `root_id` so `key_v`, `ext_bools` and
+                // `fallback_v` all dominate the lookup.
+                let Some(root_pos) = self.blocks[b].body.iter().position(|&id| id == root_id)
+                else {
+                    continue;
+                };
+                let pre_len = self.blocks[b].body.len();
+                let n_const = self.i32(n_entries as u32);
+                let zero = self.i32(0);
+                let in_range = self.cmp(b, pred::IULT, key_v, n_const);
+                let idx = self.select(b, in_range, key_v, zero);
+                let ptr = self.element(b, gv, idx);
+                let loaded = self.load(b, ptr);
+                let other_v = if other_raw == u64::MAX {
+                    fallback_v.unwrap()
+                } else {
+                    self.i32(other_raw as u32)
+                };
+                let lut_res = self.select(b, in_range, loaded, other_v);
+
+                let final_res = if active_rows.len() == n_rows {
+                    lut_res
+                } else {
+                    // Exact boolean formula for `active_rows` over
+                    // `ext_bools` (at most 3).
+                    let t_bool = self.bool(true);
+                    let mut cond: Option<V> = None;
+                    for &row in &active_rows {
+                        let mut term: Option<V> = None;
+                        for (bit_i, &eb) in ext_bools.iter().enumerate() {
+                            let lit = if (row >> bit_i) & 1 != 0 {
+                                eb
+                            } else {
+                                self.bin(b, Bin::Xor, eb, t_bool)
+                            };
+                            term = Some(match term {
+                                None => lit,
+                                Some(prev) => self.bin(b, Bin::And, prev, lit),
+                            });
+                        }
+                        let term = term.unwrap();
+                        cond = Some(match cond {
+                            None => term,
+                            Some(prev) => self.bin(b, Bin::Or, prev, term),
+                        });
+                    }
+                    let inact_v = match inactive_val.unwrap() {
+                        u64::MAX => fallback_v.unwrap(),
+                        c => self.i32(c as u32),
+                    };
+                    self.select(b, cond.unwrap(), lut_res, inact_v)
+                };
+
+                // Splice the new instructions in just before `root_pos`.
+                let added: Vec<u32> = self.blocks[b].body.drain(pre_len..).collect();
+                self.blocks[b].body.splice(root_pos..root_pos, added);
+                self.replace_inst_uses(root_id, final_res);
+                folded_insts.extend(seen_sel.iter().copied());
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -8230,13 +9089,13 @@ mod tests {
 
     // Evaluate the small integer graphs emitted by the classification and
     // lane-count tests. A load represents the varying input value.
-    fn eval_integer(m: &Module, v: V, input: u32) -> u32 {
+    pub(super) fn eval_integer(m: &Module, v: V, input: u32) -> u32 {
         if let Some((_, k)) = m.int_k(v) {
             return k as u32;
         }
         let eval = |v| eval_integer(m, v, input);
         match instruction(m, v) {
-            Op::Load(_) => input,
+            &Op::Load(p) => eval_table_load(m, p, input),
             &Op::Cast(Cast::Bitcast, x) => eval(x),
             &Op::Bin(op, a, b) => {
                 let (a, b) = (eval(a), eval(b));
@@ -8296,6 +9155,27 @@ mod tests {
             },
             op => panic!("unexpected instruction {op:?}"),
         }
+    }
+
+    /// A load through a `gep` into a constant-table global reads that table;
+    /// any other load is the varying input.
+    fn eval_table_load(m: &Module, p: V, input: u32) -> u32 {
+        let V::Inst(pi) = p else { return input };
+        let Op::Gep(_, base, idxs) = &m.insts[pi as usize].op else {
+            return input;
+        };
+        let V::Global(g) = *base else { return input };
+        let Some(init) = m.globals[g as usize].init else {
+            return input;
+        };
+        let Const::Aggregate(elems) = &m.consts[init as usize].1 else {
+            return input;
+        };
+        let index = idxs
+            .last()
+            .map_or(0, |&i| eval_integer(m, i, input) as usize)
+            .min(elems.len() - 1);
+        m.int_value(V::Const(elems[index])).unwrap() as u32
     }
 
     #[test]
@@ -13399,5 +14279,203 @@ mod pr3145_tests {
         );
         assert_eq!(in_block(&m, entry), 0, "it must not be hoisted to the preheader");
         let _ = x;
+    }
+
+    fn cascade_module() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b)
+    }
+
+    #[test]
+    fn compare_cascade_lut_collapses_cfg_phi_chain_and_deduplicates() {
+        // A 7-case CFG `icmp ne K, key` -> `phi i32` cascade with a 2-case
+        // tail select (`K in 0..=8`, out of range -> 99): exact LUT entries
+        // and the join phi collapses.
+        let (mut m, head) = cascade_module();
+        let i32t = m.int(32);
+        let rty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(rty);
+        let tid_fn = m.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            rty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = m.i32(96);
+        let key = m.call(head, tid_fn, vec![op96]);
+
+        let expected: [(u32, u32); 7] = [
+            (0, 10),
+            (1, 20),
+            (2, 40),
+            (3, 80),
+            (4, 160),
+            (5, 320),
+            (6, 640),
+        ];
+        let join = m.new_block();
+        let mut inc: Vec<(V, usize)> = Vec::new();
+        let mut cur = head;
+        for &(k, val) in &expected {
+            let ck = m.i32(k);
+            let ne = m.cmp(cur, pred::NE, ck, key);
+            let hit = m.new_block();
+            let next = m.new_block();
+            m.terminate(cur, Term::CondBr(ne, next, hit));
+            m.terminate(hit, Term::Br(join));
+            let cv = m.i32(val);
+            inc.push((cv, hit));
+            cur = next;
+        }
+        // Tail: k == 7 -> 777, k == 8 -> 888, else 99.
+        let c7 = m.i32(7);
+        let c8 = m.i32(8);
+        let v7 = m.i32(777);
+        let v8 = m.i32(888);
+        let vdef = m.i32(99);
+        let eq7 = m.cmp(cur, pred::EQ, key, c7);
+        let eq8 = m.cmp(cur, pred::EQ, key, c8);
+        let s8 = m.select(cur, eq8, v8, vdef);
+        let s7 = m.select(cur, eq7, v7, s8);
+        m.terminate(cur, Term::Br(join));
+        inc.push((s7, cur));
+
+        let phi = m.phi(join, i32t);
+        m.set_phi(phi, inc);
+        // Sink the phi into an LDS store so it stays live.
+        let arr = m.array(4, i32t);
+        let lds = m.global("lds", arr, 3);
+        let z = m.i32(0);
+        let ptr = m.element(join, lds, z);
+        m.store(join, ptr, phi);
+        m.terminate(join, Term::Ret);
+
+        assert!(
+            m.pass_compare_cascade_lut(),
+            "CFG compare cascade should fold to LUT"
+        );
+        let lut_g = m.globals.iter().find(|g| g.name == "lut.0").expect("lut.0 created");
+        let init_idx = lut_g.init.expect("lut.0 has initializer");
+        let Const::Aggregate(elems) = &m.consts[init_idx as usize].1 else {
+            panic!("expected aggregate constant for lut.0");
+        };
+        let got: Vec<u32> = elems
+            .iter()
+            .map(|&v| m.int_value(V::Const(v)).expect("const elem") as u32)
+            .collect();
+        assert_eq!(got, vec![10, 20, 40, 80, 160, 320, 640, 777, 888]);
+        assert!(m.blocks[join].phis.is_empty(), "join phi should be replaced");
+    }
+
+    #[test]
+    fn compare_cascade_lut_collapses_guarded_select_chain_bit_exact() {
+        // A guarded 7-case linearized `select i32` chain over `key` with an
+        // external guard `g`.
+        let (mut m, b) = cascade_module();
+        let i32t = m.int(32);
+        let rty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(rty);
+        let tid_fn = m.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            rty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = m.i32(96);
+        let tid = m.call(b, tid_fn, vec![op96]);
+        let seven = m.i32(7);
+        let key = m.bin(b, Bin::And, tid, seven);
+        let c32 = m.i32(32);
+        let g = m.cmp(b, pred::IULT, tid, c32);
+        let z = m.i32(0);
+        let mut acc = z;
+        let vals = [11u32, 22, 33, 44, 55, 66, 77];
+        for (k, &val) in vals.iter().enumerate() {
+            let ck = m.i32(k as u32);
+            let eq = m.cmp(b, pred::EQ, key, ck);
+            let cond = m.bin(b, Bin::And, eq, g);
+            let cv = m.i32(val);
+            acc = m.select(b, cond, cv, acc);
+        }
+        let arr = m.array(4, i32t);
+        let lds = m.global("lds", arr, 3);
+        let ptr = m.element(b, lds, z);
+        m.store(b, ptr, acc);
+        m.terminate(b, Term::Ret);
+
+        assert!(
+            m.pass_compare_cascade_lut(),
+            "linearized select cascade should fold to LUT"
+        );
+        let lut_g = m.globals.iter().find(|g| g.name == "lut.0").expect("lut.0 created");
+        let init_idx = lut_g.init.expect("lut.0 has initializer");
+        let Const::Aggregate(elems) = &m.consts[init_idx as usize].1 else {
+            panic!("expected aggregate constant for lut.0");
+        };
+        let got: Vec<u32> = elems
+            .iter()
+            .map(|&v| m.int_value(V::Const(v)).expect("const elem") as u32)
+            .collect();
+        assert_eq!(got, vec![11, 22, 33, 44, 55, 66, 77]);
+    }
+
+    #[test]
+    fn compare_cascade_lut_is_bit_exact_over_the_key_domain() {
+        // Every key 0..64 through the guarded select cascade keeps the value
+        // the unfolded chain computes, including keys outside the LUT.
+        let (mut m, b) = cascade_module();
+        let i32t = m.int(32);
+        let varying = m.global("varying", i32t, 3);
+        let tid = m.load(b, varying);
+        let seven = m.i32(7);
+        let key = m.bin(b, Bin::And, tid, seven);
+        let c32 = m.i32(32);
+        let g = m.cmp(b, pred::IULT, tid, c32);
+        let z = m.i32(0);
+        let mut acc = z;
+        let vals = [11u32, 22, 33, 44, 55, 66, 77];
+        for (k, &val) in vals.iter().enumerate() {
+            let ck = m.i32(k as u32);
+            let eq = m.cmp(b, pred::EQ, key, ck);
+            let cond = m.bin(b, Bin::And, eq, g);
+            let cv = m.i32(val);
+            acc = m.select(b, cond, cv, acc);
+        }
+        let arr = m.array(4, i32t);
+        let lds = m.global("lds", arr, 3);
+        let ptr = m.element(b, lds, z);
+        m.store(b, ptr, acc);
+        m.terminate(b, Term::Ret);
+
+        let original = acc;
+        assert!(m.pass_compare_cascade_lut());
+        let stored = m.blocks[b]
+            .body
+            .iter()
+            .rev()
+            .find_map(|&id| match m.insts[id as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .expect("store");
+        assert_ne!(stored, original, "the store should read the folded value");
+        for tid in 0..64u32 {
+            assert_eq!(
+                super::tests::eval_integer(&m, stored, tid),
+                super::tests::eval_integer(&m, original, tid),
+                "tid={tid}"
+            );
+        }
+    }
+
+    #[test]
+    fn cascade_lut_is_off_by_default() {
+        assert_eq!(ALL & CASCADE, 0);
+        assert_eq!(MODULE & CASCADE, 0);
     }
 }
