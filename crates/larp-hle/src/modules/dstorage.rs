@@ -1,4 +1,4 @@
-//! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
+﻿//! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
 //! slots here are the ones the title calls, read from its call
@@ -37,6 +37,454 @@ use larp_gpu::mips::Destination;
 mod inflate_cache;
 mod stats;
 mod store;
+
+/// GDeflate, the console's tile framing of DEFLATE: a header naming the tiles,
+/// then each tile a DEFLATE bit stream shared by 32 interleaved lanes. Ported
+/// from the upstream C++ decoder (`blackwall-core` `src/io/dstorage_codec.cpp`
+/// `DsDecodeGDeflate` and `DecodeGDeflateTile`).
+mod gdeflate {
+    /// A whole tile's output, and the lanes one bit stream interleaves.
+    const TILE: usize = 65536;
+    const LANES: usize = 32;
+    /// A corrupt header must not make the decoder reserve more than this.
+    const CEILING: u64 = 1 << 30;
+
+    fn read_u32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Lane {
+        bits: u64,
+        count: i32,
+    }
+
+    /// Reads bits from 32 lanes fed by 32-bit words in lane order: a lane
+    /// takes the next unclaimed word when its buffer drops below 32 bits.
+    struct BitReader<'a> {
+        base: &'a [u8],
+        word: usize,
+        lanes: [Lane; LANES],
+    }
+
+    impl<'a> BitReader<'a> {
+        fn new(data: &'a [u8]) -> Option<Self> {
+            if data.len() < LANES * 4 {
+                return None;
+            }
+            let mut reader = BitReader { base: data, word: 0, lanes: [Lane::default(); LANES] };
+            for lane in &mut reader.lanes {
+                lane.bits = u64::from(read_u32(data, reader.word * 4));
+                lane.count = 32;
+                reader.word += 1;
+            }
+            Some(reader)
+        }
+
+        fn maybe_refill(&mut self, lane: usize) {
+            let count = self.lanes[lane].count;
+            if count >= 32 || self.word >= self.base.len() / 4 {
+                return;
+            }
+            let word = u64::from(read_u32(self.base, self.word * 4));
+            self.word += 1;
+            let lane = &mut self.lanes[lane];
+            lane.bits |= word << count;
+            lane.count += 32;
+        }
+
+        /// Bits inside one field: a field never refills in the middle (the
+        /// lane had at least 32 bits when it began, and a field is at most 31).
+        fn read(&mut self, lane: usize, n: u32) -> Option<u32> {
+            if n == 0 {
+                return Some(0);
+            }
+            let lane = &mut self.lanes[lane];
+            if n > 32 || lane.count < n as i32 {
+                return None;
+            }
+            let mask = if n == 32 { 0xFFFF_FFFF } else { (1u64 << n) - 1 };
+            let value = (lane.bits & mask) as u32;
+            lane.bits >>= n;
+            lane.count -= n as i32;
+            Some(value)
+        }
+    }
+
+    const MAX_BITS: usize = 15;
+
+    /// A canonical Huffman table, as `HuffTable` upstream.
+    struct Huff {
+        counts: [i32; MAX_BITS + 1],
+        symbols: [i32; 288],
+        single: i32,
+        empty: bool,
+    }
+
+    impl Huff {
+        fn new() -> Self {
+            Huff { counts: [0; MAX_BITS + 1], symbols: [0; 288], single: -1, empty: true }
+        }
+
+        fn build(&mut self, lengths: &[i32]) -> Option<()> {
+            self.counts = [0; MAX_BITS + 1];
+            let (mut nonzero, mut last_symbol, mut last_length) = (0, -1, 0);
+            for (i, &length) in lengths.iter().enumerate() {
+                if !(0..=MAX_BITS as i32).contains(&length) {
+                    return None;
+                }
+                self.counts[length as usize] += 1;
+                if length != 0 {
+                    nonzero += 1;
+                    last_symbol = i as i32;
+                    last_length = length;
+                }
+            }
+            self.single = -1;
+            self.empty = nonzero == 0;
+            if self.empty {
+                return Some(());
+            }
+            let mut left = 1;
+            for len in 1..=MAX_BITS {
+                left <<= 1;
+                left -= self.counts[len];
+                if left < 0 {
+                    return None;
+                }
+            }
+            // A complete code, except an empty distance code and a
+            // single-symbol length-one code (both bit values decode it).
+            if left != 0 && !(nonzero == 1 && last_length == 1) {
+                return None;
+            }
+            if nonzero == 1 && last_length == 1 {
+                self.single = last_symbol;
+            }
+            let mut offsets = [0usize; MAX_BITS + 1];
+            for len in 1..MAX_BITS {
+                offsets[len + 1] = offsets[len] + self.counts[len] as usize;
+            }
+            for (symbol, &length) in lengths.iter().enumerate() {
+                if length != 0 {
+                    let at = &mut offsets[length as usize];
+                    self.symbols[*at] = symbol as i32;
+                    *at += 1;
+                }
+            }
+            Some(())
+        }
+
+        fn decode(&self, reader: &mut BitReader, lane: usize) -> Option<i32> {
+            if self.single >= 0 {
+                reader.read(lane, 1)?;
+                return Some(self.single);
+            }
+            if self.empty {
+                return None;
+            }
+            let (mut code, mut first, mut index) = (0i32, 0i32, 0usize);
+            for len in 1..=MAX_BITS {
+                code |= reader.read(lane, 1)? as i32;
+                let count = self.counts[len];
+                if code - count < first {
+                    return self.symbols.get(index + (code - first) as usize).copied();
+                }
+                index += count as usize;
+                first += count;
+                first <<= 1;
+                code <<= 1;
+            }
+            None
+        }
+    }
+
+    fn fixed_tables() -> (Huff, Huff) {
+        let mut litlen = Huff::new();
+        let mut ll = [0i32; 288];
+        for (i, length) in ll.iter_mut().enumerate() {
+            *length = match i {
+                0..=143 => 8,
+                144..=255 => 9,
+                256..=279 => 7,
+                _ => 8,
+            };
+        }
+        litlen.build(&ll);
+        let mut dist = Huff::new();
+        dist.build(&[5i32; 32]);
+        (litlen, dist)
+    }
+
+    fn dynamic_tables(reader: &mut BitReader) -> Option<(Huff, Huff)> {
+        const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        let header = reader.read(0, 14)?;
+        reader.maybe_refill(0);
+        let nlit = (header & 31) as usize + 257;
+        let ndist = ((header >> 5) & 31) as usize + 1;
+        let nclen = ((header >> 10) & 15) as usize + 4;
+        if nlit > 288 || ndist > 32 {
+            return None;
+        }
+        let mut cl_lens = [0i32; 19];
+        for (i, &symbol) in ORDER.iter().enumerate().take(nclen) {
+            cl_lens[symbol] = reader.read(i, 3)? as i32;
+            reader.maybe_refill(i);
+        }
+        let mut cl_table = Huff::new();
+        cl_table.build(&cl_lens)?;
+
+        let mut all_lens = [0i32; 288 + 32];
+        let total = nlit + ndist;
+        let mut idx = 0;
+        while idx < total {
+            for lane in 0..LANES {
+                if idx >= total {
+                    break;
+                }
+                let symbol = cl_table.decode(reader, lane)?;
+                if !(0..=18).contains(&symbol) {
+                    return None;
+                }
+                let (value, count) = match symbol {
+                    0..=15 => (symbol, 1),
+                    16 => {
+                        if idx == 0 {
+                            return None;
+                        }
+                        (all_lens[idx - 1], 3 + reader.read(lane, 2)? as i32)
+                    }
+                    17 => (0, 3 + reader.read(lane, 3)? as i32),
+                    _ => (0, 11 + reader.read(lane, 7)? as i32),
+                };
+                reader.maybe_refill(lane);
+                if idx + count as usize > total {
+                    return None;
+                }
+                for _ in 0..count {
+                    all_lens[idx] = value;
+                    idx += 1;
+                }
+            }
+        }
+        if nlit > 286 && all_lens[286] != 0 {
+            return None;
+        }
+        if nlit > 287 && all_lens[287] != 0 {
+            return None;
+        }
+        if all_lens[256] == 0 {
+            return None;
+        }
+        let mut litlen = Huff::new();
+        litlen.build(&all_lens[..nlit])?;
+        let mut dist = Huff::new();
+        dist.build(&all_lens[nlit..nlit + ndist])?;
+        Some((litlen, dist))
+    }
+
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+        163, 195, 227, 3,
+    ];
+    const LEN_EXTRA: [u8; 29] =
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16];
+    const DIST_BASE: [u16; 32] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153,
+    ];
+    const DIST_EXTRA: [u8; 32] =
+        [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14];
+
+    #[derive(Clone, Copy, Default)]
+    struct LaneState {
+        in_dist: bool,
+        len: u32,
+        pos: usize,
+    }
+
+    fn decode_tile(data: &[u8], out: &mut [u8]) -> bool {
+        let Some(mut reader) = BitReader::new(data) else {
+            return false;
+        };
+        let (fixed_ll, fixed_dist) = fixed_tables();
+        let expected = out.len();
+        let mut out_pos = 0usize;
+        let mut bfinal = false;
+        while !bfinal {
+            let Some(header) = reader.read(0, 3) else {
+                return false;
+            };
+            reader.maybe_refill(0);
+            bfinal = header & 1 != 0;
+            match (header >> 1) & 3 {
+                0 => {
+                    let Some(len) = reader.read(0, 16) else {
+                        return false;
+                    };
+                    reader.maybe_refill(0);
+                    let len = len as usize;
+                    if out_pos + len > expected {
+                        return false;
+                    }
+                    let mut i = 0;
+                    while i < len {
+                        let lanes = LANES.min(len - i);
+                        for lane in 0..lanes {
+                            let Some(byte) = reader.read(lane, 8) else {
+                                return false;
+                            };
+                            reader.maybe_refill(lane);
+                            out[out_pos + i + lane] = byte as u8;
+                        }
+                        i += LANES;
+                    }
+                    out_pos += len;
+                }
+                1 | 2 => {
+                    let (dyn_ll, dyn_dist);
+                    let (ll, dl) = if (header >> 1) & 3 == 2 {
+                        let Some((ll, dl)) = dynamic_tables(&mut reader) else {
+                            return false;
+                        };
+                        dyn_ll = ll;
+                        dyn_dist = dl;
+                        (&dyn_ll, &dyn_dist)
+                    } else {
+                        (&fixed_ll, &fixed_dist)
+                    };
+                    let mut state = [LaneState::default(); LANES];
+                    let (mut ended, mut final_round) = (false, false);
+                    loop {
+                        let mut round_pos = out_pos;
+                        for lane in 0..LANES {
+                            let lane_state = &mut state[lane];
+                            if lane_state.in_dist {
+                                let Some(dsym) = dl.decode(&mut reader, lane) else {
+                                    return false;
+                                };
+                                if !(0..32).contains(&dsym) {
+                                    return false;
+                                }
+                                let dsym = dsym as usize;
+                                let Some(dextra) = reader.read(lane, u32::from(DIST_EXTRA[dsym])) else {
+                                    return false;
+                                };
+                                reader.maybe_refill(lane);
+                                let dist = u32::from(DIST_BASE[dsym]) + dextra;
+                                if dist == 0
+                                    || dist as usize > lane_state.pos
+                                    || lane_state.pos + lane_state.len as usize > expected
+                                {
+                                    return false;
+                                }
+                                for k in 0..lane_state.len as usize {
+                                    out[lane_state.pos + k] = out[lane_state.pos + k - dist as usize];
+                                }
+                                lane_state.in_dist = false;
+                                lane_state.len = 0;
+                                continue;
+                            }
+                            if ended {
+                                continue;
+                            }
+                            let Some(sym) = ll.decode(&mut reader, lane) else {
+                                return false;
+                            };
+                            if !(0..=285).contains(&sym) {
+                                return false;
+                            }
+                            if sym < 256 {
+                                reader.maybe_refill(lane);
+                                if round_pos >= expected {
+                                    return false;
+                                }
+                                out[round_pos] = sym as u8;
+                                round_pos += 1;
+                            } else if sym == 256 {
+                                reader.maybe_refill(lane);
+                                ended = true;
+                            } else {
+                                let lidx = (sym - 257) as usize;
+                                let Some(extra) = reader.read(lane, u32::from(LEN_EXTRA[lidx])) else {
+                                    return false;
+                                };
+                                reader.maybe_refill(lane);
+                                let match_len = u32::from(LEN_BASE[lidx]) + extra;
+                                if match_len == 0 || round_pos + match_len as usize > expected {
+                                    return false;
+                                }
+                                lane_state.in_dist = true;
+                                lane_state.len = match_len;
+                                lane_state.pos = round_pos;
+                                round_pos += match_len as usize;
+                            }
+                        }
+                        out_pos = round_pos;
+                        if ended {
+                            if final_round {
+                                break;
+                            }
+                            if !state.iter().any(|s| s.in_dist) {
+                                break;
+                            }
+                            // After the end-of-block round one more round
+                            // reads the pending distances; idle lanes read nothing.
+                            final_round = true;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        out_pos == expected
+    }
+
+    /// Decodes a GDeflate stream into its exact output: the header's tile
+    /// table, then each tile's bit stream.
+    pub(super) fn decode(src: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if src.len() < 8 {
+            return Err("GDeflate stream too small");
+        }
+        if src[0] != 0x04 || src[1] != 0xFB {
+            return Err("not a GDeflate stream");
+        }
+        let tiles = u16::from_le_bytes([src[2], src[3]]) as usize;
+        let flags = read_u32(src, 4);
+        if flags & 3 != 0 {
+            return Err("GDeflate tile size other than 64 KiB");
+        }
+        let last_raw = (flags >> 2) & 0x3_FFFF;
+        let last_size = if last_raw == 0 { TILE } else { last_raw as usize };
+        if tiles == 0 {
+            return Ok(Vec::new());
+        }
+        let expected = (tiles as u64 - 1) * TILE as u64 + last_size as u64;
+        if expected > CEILING {
+            return Err("GDeflate stream past the ceiling");
+        }
+        let table_end = 8 + tiles * 4;
+        if src.len() < table_end {
+            return Err("GDeflate table truncated");
+        }
+        let mut out = vec![0u8; expected as usize];
+        let mut previous = 0usize;
+        for tile in 0..tiles {
+            let tile_end = read_u32(src, 8 + tile * 4) as usize;
+            if tile_end < previous || table_end + tile_end > src.len() {
+                return Err("GDeflate tile table");
+            }
+            let tile_out = if tile + 1 == tiles { last_size } else { TILE };
+            let start = table_end + previous;
+            let end = table_end + tile_end;
+            if !decode_tile(&src[start..end], &mut out[tile * TILE..tile * TILE + tile_out]) {
+                return Err("GDeflate tile did not decode");
+            }
+            previous = tile_end;
+        }
+        Ok(out)
+    }
+}
 
 use stats::{Phase, Served, Stamp};
 
@@ -419,7 +867,7 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
-    /// Weighted round robin: each class's virtual time (bytes × cost), and
+    /// Weighted round robin: each class's virtual time (bytes Ã— cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; 4],
@@ -857,8 +1305,8 @@ impl Lane {
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let buffered = request.options & (ZLIB | BCPACK | GDEFLATE) != 0;
+    if buffered && request.options & (MEMORY_SOURCE | SOURCE_PHYSICAL) == 0 {
         u64::from(request.source_size)
     } else {
         0
@@ -922,11 +1370,11 @@ fn close_lane(id: u64) {
 #[derive(Clone, Copy)]
 struct Request {
     options: u64,
-    /// An address, or with `PAGE_DESTINATION` an array of 64 KiB page
-    /// numbers (such a request fails, [`execute`]).
+    /// An address, or with `PAGE_DESTINATION` the base of a 64 KiB physical
+    /// page ([`execute`] adds the page offset).
     destination: *mut c_void,
-    /// With `PAGE_DESTINATION`, the low 16 bits are where in the first page
-    /// the destination starts.
+    /// With `PAGE_DESTINATION`, the low 16 bits are the 4 KiB page inside
+    /// `destination` where the write starts.
     _page_offset: u64,
     destination_size: u32,
     /// Our file object, or with `MEMORY_SOURCE` an address.
@@ -947,10 +1395,12 @@ impl Request {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
     }
 
-    /// Our file object for a file-backed request (`None` for memory sources,
-    /// unsupported options that never dereference `source`, or null; larp #5461).
+    /// Our file object for a file-backed request (`None` for memory and
+    /// physical sources, unsupported options that never dereference
+    /// `source`, or null; larp #5461).
     fn file_source(&self) -> Option<*mut Instance<File>> {
-        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+        const FILE_OPTIONS: u64 = ZLIB | BCPACK | GDEFLATE | SWIZZLE | PAGE_DESTINATION;
+        (self.options & !FILE_OPTIONS == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
 }
@@ -1017,14 +1467,23 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
 const ZLIB: u64 = 1;
 /// Bits 1-4: decode BCPack data of this BC format number (0: none).
 const BCPACK: u64 = 0xf << 1;
-/// The destination is physical pages: the title's streaming pager's pool
-/// named its pages so, and it does not run (`larp_gpu::pager`), so every
-/// read names its destination by address. A request with it fails, said
-/// once ([`execute`]).
+/// Bits 5-20: the destination's XG swizzle mode (0: linear). The destination
+/// is texture memory, and the subresource's box is in the request's `tag`
+/// word: width in blocks in the low 16 bits, height in the high 16.
+const SWIZZLE: u64 = 0xffff << 5;
+const SWIZZLE_SHIFT: u32 = 5;
+/// The destination is a view of physical memory: the title's streaming
+/// pager's pool. `destination` is the base of a 64 KiB page and the low 16
+/// bits of `page_offset` name the 4 KiB page inside it where the write starts.
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+/// The source is a view of physical memory: read like a memory source.
+const SOURCE_PHYSICAL: u64 = 1 << 23;
+/// The source is a GDeflate tile stream (32-lane interleaved DEFLATE).
+const GDEFLATE: u64 = 1 << 24;
+/// The console's physical page and the host page a `page_offset` counts.
+const PHYSICAL_PAGE: usize = 65536;
+const HOST_PAGE: usize = 4096;
 
 enum Command {
     /// A read, with where its address destination lies, asked at its
@@ -1215,28 +1674,47 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
-    if options & PAGE_DESTINATION != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                options = format_args!("{options:#x}"),
-                destination_size = request.destination_size,
-                name = basename(&text(request.name)),
-                "dstorage: requests that name their destination by physical pages are not supported: they fail \
-                 with their destinations unwritten"
-            );
-        });
-        return Err(E_NOTIMPL);
-    }
-    if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
+    if options & !(ZLIB | BCPACK | MEMORY_SOURCE | SWIZZLE | PAGE_DESTINATION | SOURCE_PHYSICAL | GDEFLATE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
+    if options & SOURCE_PHYSICAL != 0 && request.source as usize % PHYSICAL_PAGE != 0 {
+        return Err(fail(E_INVALIDARG, "physical source is not page aligned"));
+    }
+    // A physical destination is a view of the console's page pool: the base
+    // is a whole 64 KiB page and `page_offset` names the 4 KiB page inside it
+    // the write starts at (upstream `dstorage_guest.cpp` `RunRequest`).
+    let adjusted;
+    let title = Destination::Title;
+    let (request, into) = if options & PAGE_DESTINATION != 0 {
+        let base = request.destination as usize;
+        if base % PHYSICAL_PAGE != 0 {
+            return Err(fail(E_INVALIDARG, "physical destination is not page aligned"));
+        }
+        let offset = ((request._page_offset & 0xFFFF) as usize) * HOST_PAGE;
+        if offset >= request.destination_size as usize {
+            return Err(fail(E_INVALIDARG, "physical destination offset"));
+        }
+        adjusted = Request {
+            destination: (base + offset) as *mut c_void,
+            destination_size: request.destination_size - offset as u32,
+            options: options & !PAGE_DESTINATION,
+            _page_offset: 0,
+            ..*request
+        };
+        (&adjusted, Some(&title))
+    } else {
+        (request, into)
+    };
+    let options = request.options;
+    if options & SWIZZLE != 0 {
+        return execute_swizzled(request, into);
+    }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
-    if options & (ZLIB | BCPACK) == 0 {
+    if options & (ZLIB | BCPACK | GDEFLATE) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
@@ -1252,7 +1730,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        let bytes = if options & (MEMORY_SOURCE | SOURCE_PHYSICAL) == 0 {
             Some(read_file_bytes(request)?)
         } else {
             None
@@ -1268,6 +1746,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+    }
+    if options & GDEFLATE != 0 && bc == 0 {
+        let source = read_source(request)?;
+        let decoded = gdeflate::decode(&source).map_err(|why| fail(INVALID_DATA, why))?;
+        if decoded.len() > size {
+            return Err(fail(E_INVALIDARG, "GDeflate larger than destination"));
+        }
+        let n = decoded.len();
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&decoded);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Decoded);
     }
     if let Some(result) = inflate_cache::serve(request) {
         let entry = result?;
@@ -1322,9 +1815,117 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     Ok(Served::Decoded)
 }
 
+/// Bytes in one block of a BC format number (`DsBcPackBlockBytes` upstream).
+fn bc_block_bytes(bc: u8) -> Option<u32> {
+    Some(match bc {
+        1 | 4 => 8,
+        2 | 3 | 5 | 6 | 7 | 8 => 16,
+        _ => return None,
+    })
+}
+
+/// A request into a swizzled destination: decode the source into staging,
+/// then place its blocks in the console's texture layout. The destination is
+/// texture memory, so the box of the subresource is in the request's `tag`
+/// word (upstream `dstorage_guest.cpp` `PlaceSwizzled`).
+fn execute_swizzled(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    let options = request.options;
+    let swizzle = ((options & SWIZZLE) >> SWIZZLE_SHIFT) as u32;
+    let bc = ((options & BCPACK) >> 1) as u8;
+    let size = request.destination_size as usize;
+    let mut decoded = vec![0u8; size];
+    let n = if options & GDEFLATE != 0 {
+        // GDeflate wins over zlib and BCPack, as upstream's `CompressionOf`.
+        let source = read_source(request)?;
+        let bytes = gdeflate::decode(&source).map_err(|why| fail(request, INVALID_DATA, why))?;
+        if bytes.len() > size {
+            return Err(fail(request, E_INVALIDARG, "GDeflate larger than destination"));
+        }
+        decoded[..bytes.len()].copy_from_slice(&bytes);
+        bytes.len()
+    } else if bc != 0 {
+        let tables = bcpack_tables()?;
+        let source = unpacked_source(request, bc)?;
+        stats::timed(Phase::Unpack, || bcpack::decode(bc, &source, &mut decoded, tables))
+            .map(|()| size)
+            .map_err(|e| fail(request, INVALID_DATA, &e.to_string()))?
+    } else if options & ZLIB != 0 {
+        let source = read_source(request)?;
+        inflate(&source, &mut decoded).map_err(|hr| fail(request, hr, "zlib"))?
+    } else {
+        let source = read_source(request)?;
+        if source.len() > size {
+            return Err(fail(request, E_INVALIDARG, "source larger than destination"));
+        }
+        decoded[..source.len()].copy_from_slice(&source);
+        source.len()
+    };
+    into_destination(request, into, size, |out| {
+        place_swizzled(out, swizzle, bc, request.tag, &decoded[..n])
+            .map_err(|why| fail(request, E_INVALIDARG, why))?;
+        Ok(n)
+    })
+    .map(|()| Served::Decoded)
+}
+
+/// Places linear BC blocks in a swizzled 2D subresource: `box` is its width in
+/// blocks (low 16 bits) and height (high 16), 0 for one row of all the blocks.
+fn place_swizzled(
+    destination: &mut [u8],
+    swizzle: u32,
+    bc: u8,
+    box_: u64,
+    decoded: &[u8],
+) -> Result<(), &'static str> {
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let block_bytes = bc_block_bytes(bc).ok_or("swizzled destination names no BC format")? as usize;
+    let (mut width, mut height) = ((box_ & 0xFFFF) as u32, (box_ >> 16) as u32);
+    if box_ == 0 {
+        if decoded.is_empty() {
+            return Ok(());
+        }
+        if decoded.len() % block_bytes != 0 {
+            return Err("swizzled destination is not whole blocks");
+        }
+        let blocks = decoded.len() / block_bytes;
+        if blocks > 0xFFFF {
+            return Err("swizzled destination names too many blocks");
+        }
+        width = blocks as u32;
+        height = 1;
+    } else if width == 0 || height == 0 {
+        return Err("swizzled destination box is empty");
+    }
+    if decoded.len() != width as usize * height as usize * block_bytes {
+        return Err("swizzled destination size does not match its box");
+    }
+    let desc = Desc {
+        dimension: Dimension::Tex2d,
+        width: width * 4,
+        height: height * 4,
+        depth: 1,
+        mips: 1,
+        element_bytes: block_bytes as u32,
+        block: 4,
+        samples: 1,
+        swizzle: Swizzle(swizzle),
+    };
+    let layout = Layout::new(&desc).map_err(|_| "swizzle mode has no layout")?;
+    if !layout.addressable() {
+        return Err("swizzle mode has no texel addressing");
+    }
+    if layout.size > destination.len() as u64 {
+        return Err("swizzled destination is too small");
+    }
+    let row_pitch = width as usize * block_bytes;
+    layout
+        .tile(destination, 0, 0, decoded, row_pitch, row_pitch * height as usize)
+        .map_err(|_| "swizzled destination did not place")
+}
+
 /// The store's name for a request's file (none for a memory source).
 fn file_id(request: &Request) -> Option<&store::FileId> {
-    if request.options & MEMORY_SOURCE != 0 {
+    if request.options & (MEMORY_SOURCE | SOURCE_PHYSICAL) != 0 {
         return None;
     }
     // SAFETY: a file object we created; the title keeps it open until the
@@ -1530,7 +2131,7 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
+    if request.options & (MEMORY_SOURCE | SOURCE_PHYSICAL) != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
@@ -1545,7 +2146,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    if request.options & MEMORY_SOURCE != 0 {
+    if request.options & (MEMORY_SOURCE | SOURCE_PHYSICAL) != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
@@ -1965,5 +2566,147 @@ mod queue_tests {
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A physical destination is a view of the console's page pool: the base
+    /// is a 64 KiB page and the low 16 bits of `page_offset` name the 4 KiB
+    /// page inside it the write starts at.
+    #[test]
+    fn a_physical_destination_starts_at_its_page_offset() {
+        let raw = vec![0u8; PHYSICAL_PAGE * 3];
+        let base = (raw.as_ptr() as usize + PHYSICAL_PAGE - 1) & !(PHYSICAL_PAGE - 1);
+        let source = [1u8, 2, 3, 4];
+        let request = Request {
+            options: PAGE_DESTINATION | MEMORY_SOURCE,
+            destination: base as *mut c_void,
+            _page_offset: 1,
+            destination_size: 8192,
+            source: source.as_ptr().cast(),
+            source_size: source.len() as u32,
+            ..test_req(source.len() as u32, 0)
+        };
+        assert!(matches!(execute(&request, Some(&Destination::Title)), Ok(Served::Plain)));
+        let at = base - raw.as_ptr() as usize + HOST_PAGE;
+        assert_eq!(&raw[at..at + source.len()], source);
+        assert_eq!(&raw[..at], vec![0u8; at]);
+
+        // A view that does not start on a physical page is refused.
+        let unaligned = Request { destination: (base + 1) as *mut c_void, ..request };
+        assert!(matches!(execute(&unaligned, Some(&Destination::Title)), Err(E_INVALIDARG)));
+        // So is an offset past the destination.
+        let past = Request { _page_offset: 2, ..request };
+        assert!(matches!(execute(&past, Some(&Destination::Title)), Err(E_INVALIDARG)));
+    }
+
+    /// A swizzled destination is texture memory: the blocks land at the
+    /// layout's offsets, not linearly.
+    #[test]
+    fn a_swizzled_destination_places_blocks_in_the_texture_layout() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let (blocks_w, blocks_h) = (64u32, 64u32);
+        let source: Vec<u8> = (0..blocks_w * blocks_h).flat_map(|i| u64::from(i).to_le_bytes()).collect();
+        let mut destination = vec![0u8; 1 << 20];
+        place_swizzled(
+            &mut destination,
+            9,
+            1,
+            u64::from(blocks_w) | (u64::from(blocks_h) << 16),
+            &source,
+        )
+        .unwrap();
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: blocks_w * 4,
+            height: blocks_h * 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 8,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(9),
+        })
+        .unwrap();
+        let mut swizzled = false;
+        for (x, y) in [(0, 0), (1, 0), (32, 0), (0, 32), (33, 17), (63, 63)] {
+            let at = layout.offset(0, x, y, 0).unwrap() as usize;
+            let linear = (y * blocks_w + x) as usize * 8;
+            swizzled |= at != linear;
+            assert_eq!(&destination[at..at + 8], &source[linear..linear + 8], "block ({x},{y})");
+        }
+        assert!(swizzled, "the 64 KiB mode must not place every block linearly");
+    }
+
+    /// A GDeflate stream: one tile holding one stored block of `data` (at
+    /// most 32 bytes).
+    fn gdeflate_stored(data: &[u8]) -> Vec<u8> {
+        assert!(!data.is_empty() && data.len() <= 32);
+        // The tile's bit stream is 32 interleaved lanes; the first 32 words
+        // are the lanes' initial buffers, and each reading lane refills.
+        let mut tile = vec![0u8; (32 + data.len()) * 4];
+        let word0 = 1u32 | ((data.len() as u32) << 3) | ((data[0] as u32) << 19);
+        tile[..4].copy_from_slice(&word0.to_le_bytes());
+        for (i, &byte) in data.iter().enumerate().skip(1) {
+            tile[4 * i..4 * i + 4].copy_from_slice(&(byte as u32).to_le_bytes());
+        }
+        let mut stream = vec![0x04, 0xFB, 1, 0];
+        stream.extend_from_slice(&((data.len() as u32) << 2).to_le_bytes());
+        stream.extend_from_slice(&(tile.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&tile);
+        stream
+    }
+
+    #[test]
+    fn a_gdeflate_source_decodes_its_tiles() {
+        let stream = gdeflate_stored(b"WXYZ");
+        let mut out = [0u8; 4];
+        let request = Request {
+            options: GDEFLATE | MEMORY_SOURCE,
+            destination: out.as_mut_ptr().cast(),
+            destination_size: out.len() as u32,
+            source: stream.as_ptr().cast(),
+            source_size: stream.len() as u32,
+            ..test_req(stream.len() as u32, 0)
+        };
+        assert!(matches!(execute(&request, Some(&Destination::Title)), Ok(Served::Decoded)));
+        assert_eq!(&out, b"WXYZ");
+        // A stream that is not GDeflate is a bad source, not a crash.
+        let bad = Request { source_size: 8, ..request };
+        assert!(matches!(execute(&bad, Some(&Destination::Title)), Err(INVALID_DATA)));
+    }
+
+    /// GDeflate and a swizzle together: the decoded blocks are placed in the
+    /// texture, not copied linearly.
+    #[test]
+    fn a_gdeflate_source_can_fill_a_swizzled_destination() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let source: Vec<u8> = (0..16).collect();
+        let stream = gdeflate_stored(&source);
+        let mut destination = vec![0u8; 1 << 16];
+        let request = Request {
+            options: GDEFLATE | (9 << SWIZZLE_SHIFT) | (1 << 1) | MEMORY_SOURCE,
+            destination: destination.as_mut_ptr().cast(),
+            destination_size: destination.len() as u32,
+            source: stream.as_ptr().cast(),
+            source_size: stream.len() as u32,
+            tag: 2 | (1 << 16),
+            ..test_req(stream.len() as u32, 0)
+        };
+        assert!(matches!(execute(&request, Some(&Destination::Title)), Ok(Served::Decoded)));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 8,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 8,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(9),
+        })
+        .unwrap();
+        for x in 0..2 {
+            let at = layout.offset(0, x, 0, 0).unwrap() as usize;
+            assert_eq!(&destination[at..at + 8], &source[x as usize * 8..][..8], "block {x}");
+        }
     }
 }
