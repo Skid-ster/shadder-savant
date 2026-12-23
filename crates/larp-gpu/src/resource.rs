@@ -3213,14 +3213,72 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+fn parse_texture_at_cache(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
+/// off / `0`; `1`/`on`/`true`/`yes` enables).
+fn texture_at_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        if on {
+            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
+        }
+        on
+    })
+}
+
+/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
+const TEXTURE_AT_TLS_MAX: usize = 16_384;
+
+/// Per-thread memo of [`texture_at`] answers by address and canonical
+/// description key ([`placed_desc_key`]).
+///
+/// [`PLACED_TEXTURES`] keeps every entry for the run and never lets one go,
+/// so a cached answer cannot go stale; the cache only spares taking its lock
+/// on a repeated ask. The size bound clears the memo rather than growing
+/// without end.
+struct TextureAtCache {
+    entries: crate::host::FastMap<(u64, [u32; 14]), This>,
+    max: usize,
+}
+
+impl TextureAtCache {
+    fn new(max: usize) -> Self {
+        Self { entries: crate::host::FastMap::default(), max }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        address: u64,
+        key: [u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<This>,
+    ) -> Option<This> {
+        if let Some(&this) = self.entries.get(&(address, key)) {
+            return Some(this);
+        }
+        let this = lookup(address, &key)?;
+        if self.entries.len() >= self.max {
+            self.entries.clear();
+        }
+        self.entries.insert((address, key), this);
+        Some(this)
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
-    let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
@@ -3238,6 +3296,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    if !texture_at_cache_on() {
+        return placed_texture_at(address, &key);
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<TextureAtCache> =
+            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
+    }
+    SEEN.with(|s| s.borrow_mut().get_or_insert_with(address, key, placed_texture_at))
+}
+
+/// [`texture_at`]'s slow path: the resource of `address` and the canonical
+/// description `desc` from [`PLACED_TEXTURES`], made there on first use.
+fn placed_texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -3501,3 +3573,78 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod texture_at_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_at_cache_defaults_off_and_honors_enable_values() {
+        assert!(!parse_texture_at_cache(None));
+        assert!(!parse_texture_at_cache(Some("")));
+        assert!(!parse_texture_at_cache(Some("0")));
+        assert!(!parse_texture_at_cache(Some("off")));
+        assert!(!parse_texture_at_cache(Some("FALSE")));
+        assert!(!parse_texture_at_cache(Some(" no ")));
+        assert!(!parse_texture_at_cache(Some("invalid")));
+
+        assert!(parse_texture_at_cache(Some("1")));
+        assert!(parse_texture_at_cache(Some("on")));
+        assert!(parse_texture_at_cache(Some("TRUE")));
+        assert!(parse_texture_at_cache(Some(" yes ")));
+    }
+
+    #[test]
+    fn texture_at_cache_caches_a_repeated_lookup_under_the_canonical_key() {
+        let mut cache = TextureAtCache::new(16);
+        let asks = std::cell::Cell::new(0u32);
+        let lookup = |address: u64, _: &[u32; 14]| {
+            asks.set(asks.get() + 1);
+            Some((address + 0x1000) as This)
+        };
+        let mut raw = [0u32; 14];
+        raw[0] = 3;
+        raw[1] = 0xDEAD_BEEF;
+        raw[13] = 0xCAFE_BABE;
+        let key = placed_desc_key(&raw);
+
+        assert_eq!(cache.get_or_insert_with(0x4000, key, lookup), Some(0x5000 as This));
+        assert_eq!(asks.get(), 1, "the first lookup asks the table");
+
+        // The same texture, described again with other filler words: the
+        // canonical key is the same, so the second ask is a hit.
+        let mut again = raw;
+        again[1] = 0x1111_2222;
+        again[13] = 0x3333_4444;
+        assert_eq!(placed_desc_key(&again), key);
+        assert_eq!(cache.get_or_insert_with(0x4000, key, lookup), Some(0x5000 as This));
+        assert_eq!(asks.get(), 1, "a repeated resource query must not ask the table again");
+    }
+
+    #[test]
+    fn texture_at_cache_never_caches_none_and_bounds_its_size() {
+        let mut cache = TextureAtCache::new(2);
+        let asks = std::cell::Cell::new(0u32);
+        let none = |_: u64, _: &[u32; 14]| {
+            asks.set(asks.get() + 1);
+            None
+        };
+        let key = [7u32; 14];
+        assert!(cache.get_or_insert_with(0x10, key, none).is_none());
+        assert!(cache.get_or_insert_with(0x10, key, none).is_none());
+        assert_eq!(asks.get(), 2, "a miss is never cached");
+
+        let some = |address: u64, _: &[u32; 14]| {
+            asks.set(asks.get() + 1);
+            Some(address as This)
+        };
+        assert_eq!(cache.get_or_insert_with(0x20, [1; 14], some), Some(0x20 as This));
+        assert_eq!(cache.get_or_insert_with(0x30, [2; 14], some), Some(0x30 as This));
+        assert_eq!(asks.get(), 4);
+        // A third distinct key at the size bound clears the cache first.
+        assert_eq!(cache.get_or_insert_with(0x40, [3; 14], some), Some(0x40 as This));
+        assert_eq!(asks.get(), 5);
+        assert_eq!(cache.get_or_insert_with(0x20, [1; 14], some), Some(0x20 as This));
+        assert_eq!(asks.get(), 6, "the bound clears old entries");
+    }
+}
