@@ -544,6 +544,9 @@ struct Views {
     shapes: usize,
     /// Table entries that have no resource to release them, oldest first.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    asked_again: Vec<u64>,
 }
 
 /// Bound constant and placed views that do not fit in a compact record.
@@ -558,6 +561,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -896,9 +900,26 @@ impl Views {
         self.entry_kept(view, ownerless_cap())
     }
 
+    /// [`entry`](Self::entry), keeping at most `cap` entries of views
+    /// without a resource (0: all).
+    ///
+    /// Past the cap the oldest entry goes, unless the title asked for its
+    /// view again since it was queued or last passed over: that one is
+    /// queued again (a second chance) and the next oldest is looked at.
+    /// Evicting by creation alone dropped a view the title was still using,
+    /// as on a drive back into an area seen before, whose slots then read as
+    /// no view (#3237/#3438). Each entry is passed over at most once for
+    /// each time it is asked for again.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
         let i = match self.index.get(&view) {
-            Some(&i) => i,
+            Some(&i) => {
+                if ownerless {
+                    let (word, bit) = self.asked_again_bit(i);
+                    self.asked_again[word] |= bit;
+                }
+                i
+            }
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -913,20 +934,48 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
                 if ownerless {
-                    self.ownerless.push_back((i, self.list[i as usize].1));
-                    if self.ownerless.len() > cap
-                        && let Some((old, generation)) = self.ownerless.pop_front()
-                    {
-                        self.free_ownerless(old, generation);
-                    }
+                    self.keep_ownerless(i, cap);
                 }
                 i
             }
         };
         [i, self.list[i as usize].1]
+    }
+
+    /// The word and bit of entry `i` in [`Views::asked_again`], growing it
+    /// as entries are made.
+    fn asked_again_bit(&mut self, i: u32) -> (usize, u64) {
+        let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+        if self.asked_again.len() <= word {
+            self.asked_again.resize(word + 1, 0);
+        }
+        (word, bit)
+    }
+
+    /// Queues ownerless entry `i`, making room past `cap` first (0: all).
+    fn keep_ownerless(&mut self, i: u32, cap: usize) {
+        let (word, bit) = self.asked_again_bit(i);
+        // A reused slot starts without the chance of its last life.
+        self.asked_again[word] &= !bit;
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            let Some((old, generation)) = self.ownerless.pop_front() else {
+                break;
+            };
+            let (word, bit) = (old as usize / 64, 1u64 << (old % 64));
+            let current = self.list.get(old as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again.get(word).is_some_and(|w| w & bit != 0) {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((old, generation));
+            } else {
+                self.free_ownerless(old, generation);
+            }
+        }
+        let generation = self.list[i as usize].1;
+        self.ownerless.push_back((i, generation));
     }
 
     fn free_ownerless(&mut self, i: u32, generation: u32) {
@@ -2155,6 +2204,7 @@ mod placed_view_tests {
             free: Default::default(),
             shapes: 0,
             ownerless: Default::default(),
+            asked_again: Default::default(),
         }
     }
 
@@ -2179,6 +2229,23 @@ mod placed_view_tests {
         assert_ne!(generation, next);
         assert!(views.pool_view_keys(resource).is_empty());
         assert_eq!(views.pool_view_keys(300), [u64::from(next) << 32 | u64::from(index)]);
+    }
+
+    #[test]
+    fn a_view_asked_for_again_is_not_evicted_before_it_is_used() {
+        let mut views = empty_views();
+        let a = View::Constant(16, 16);
+        let b = View::Constant(32, 16);
+        let c = View::Constant(48, 16);
+        views.entry_kept(a.clone(), 2);
+        views.entry_kept(b.clone(), 2);
+        // The title writes a descriptor for `a` again: it is still in use.
+        views.entry_kept(a.clone(), 2);
+        // A third ownerless view needs room: the oldest by creation is `b`
+        // now, not the still-used `a`.
+        views.entry_kept(c, 2);
+        assert!(views.index.contains_key(&a));
+        assert!(!views.index.contains_key(&b));
     }
 
     #[test]
