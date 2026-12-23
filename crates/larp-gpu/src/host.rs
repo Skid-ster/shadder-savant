@@ -12234,6 +12234,22 @@ impl Drop for HostList {
     }
 }
 
+/// Whether [`HostList::reset`] must clear before opening: always without the
+/// reuse fast path (`LARP_OPT_LIST_REUSE`), and for a list not given back
+/// ([`HostList::release`]) since its last clear, which may hold something
+/// recorded since. A given-back list holds nothing: its last clear emptied it
+/// and it was not opened since.
+fn reset_clears(reuse: bool, released: bool) -> bool {
+    !reuse || !released
+}
+
+/// Whether [`HostList::own_back`] may return at once: with the reuse fast path
+/// (`LARP_OPT_LIST_REUSE`) and no texture of the layer's own out of its
+/// resting state, there is nothing to bring back and no need to take the lock.
+fn own_back_nothing(reuse: bool, away: bool) -> bool {
+    reuse && !away
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12402,7 +12418,10 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.finish_pending_close();
-        self.clear();
+        self._alive.used();
+        if reset_clears(crate::perf_flags::opt_list_reuse(), self.released()) {
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -12818,7 +12837,7 @@ impl HostList {
     /// Before the close: every texture of the layer's own the list has out
     /// of its resting state goes back to it ([`HostList::own_use`]).
     fn own_back(&self) {
-        if !self.has_dirty(DIRTY_AWAY) {
+        if own_back_nothing(crate::perf_flags::opt_list_reuse(), self.has_dirty(DIRTY_AWAY)) {
             return;
         }
         const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
@@ -18526,6 +18545,23 @@ mod lazy_touch_and_submit_tests {
                 // HostList::clear takes this mask after the last flight lands.
                 assert_eq!(dirty.swap(0, Ordering::Relaxed), DIRTY_SCRATCH | a | b);
             }
+        }
+    }
+
+    #[test]
+    fn the_reset_fast_paths_follow_the_switch() {
+        // `LARP_OPT_LIST_REUSE` on: a list given back since its last clear
+        // holds nothing, so reset need not clear it again; and a close with
+        // no texture of the layer's own out of its resting state returns at
+        // once, without taking the lock.
+        assert!(!reset_clears(true, true));
+        assert!(own_back_nothing(true, false));
+        // Something recorded since, or the switch off: the full path runs.
+        for (reuse, released) in [(true, false), (false, true), (false, false)] {
+            assert!(reset_clears(reuse, released), "reset_clears({reuse}, {released})");
+        }
+        for (reuse, away) in [(true, true), (false, false), (false, true)] {
+            assert!(!own_back_nothing(reuse, away), "own_back_nothing({reuse}, {away})");
         }
     }
 
