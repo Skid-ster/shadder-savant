@@ -422,6 +422,30 @@ fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
     out
 }
 
+/// How many of a reserved copy's `tiles` are mapped: all of them, or with on-demand mip tails
+/// (`LARP_MIP_TAILS=1`) only those the title's `pages` cover. The mip tail is the last tiles
+/// of a reserved 2D texture's tile order ([`tile_groups`] of the host's tiling), so the title
+/// having fewer pages than the copy has tiles means the tail's last tiles hold nothing the
+/// title wrote: it gave no memory to them, and on the console it would fault on reaching
+/// them. They stay unmapped (a read of one gives zeros at tiled resources tier 2) until a
+/// caller maps them ([`map`] again with more tiles).
+fn mappable(tiles: usize, pages: usize, on_demand: bool) -> usize {
+    if on_demand { tiles.min(pages) } else { tiles }
+}
+
+/// Whether mapping is on-demand for reserved 2D textures' mip tails (`LARP_MIP_TAILS`):
+/// default off, since it changes the mapping policy.
+fn mip_tails() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_MIP_TAILS")
+            .and_then(|v| v.to_str().map(|v| v.trim().to_ascii_lowercase()))
+            .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"));
+        tracing::info!(on, "alias pool: on-demand mip tails of reserved textures (LARP_MIP_TAILS)");
+        on
+    })
+}
+
 /// Reserved `resource` ([`Where::Tiled`]) gets its tiles mapped to `heap`'s
 /// tiles `tiles` names, on the graphics queue ahead of the next
 /// submission's lists ([`send`]), and holds the heap ([`hold`]). `false`
@@ -433,11 +457,20 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    if count == 0 || count as usize > tiles.len() || !hold(resource, heap) {
+    // On-demand mip tails leave the copy's last tiles unmapped (`mappable`):
+    // only the tiles the layout gave it are mapped, a prefix of the
+    // resource's, from its first.
+    let mapped = (count as usize).min(tiles.len());
+    if count == 0 || mapped == 0 || !hold(resource, heap) {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
-    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), ranges: ranges(&tiles[..count as usize]), tiles: count };
+    let mapping = Mapping {
+        resource: resource.clone(),
+        heap: heap.clone(),
+        ranges: ranges(&tiles[..mapped]),
+        tiles: mapped as u32,
+    };
     MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(mapping);
     MAPPINGS_DUE.store(true, Release);
     true
@@ -692,7 +725,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             })
             .collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        // On-demand mip tails (`LARP_MIP_TAILS`, default off): a reserved copy maps only the
+        // tiles the title's pages cover; its mip tail past them stays unmapped.
+        let on_demand = mip_tails();
+        let caps: Vec<u32> = (0..ones.len())
+            .map(|i| {
+                let full = ones[i].size.div_ceil(PAGE as u64) as usize;
+                if whole[i] { full as u32 } else { mappable(full, pages_of[i].len(), on_demand) as u32 }
+            })
+            .collect();
+        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, &caps);
         let mut placed: Vec<(u64, u64, usize)> =
             (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
         for (i, map) in maps.into_iter().enumerate() {
@@ -826,10 +868,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
-/// the title's pages under each (`pages_of`, in address order, each once)
-/// and which share a page (`shares`): each member's offset (of one placed
-/// `whole`, else 0), each other one's heap tile for each of its tiles, and
-/// the heap's tiles.
+/// the title's pages under each (`pages_of`, in address order, each once),
+/// which share a page (`shares`), and how many tiles each maps (`caps`: all
+/// of its tiles, or with on-demand mip tails only those its pages cover):
+/// each member's offset (of one placed `whole`, else 0), each other one's
+/// heap tile for each of its mapped tiles, and the heap's tiles.
 ///
 /// Every heap tile has the members on it, and a member goes on a tile only
 /// if it shares a page with every member there: so two members overlap
@@ -847,10 +890,13 @@ fn tile_layout(
     whole: &[bool],
     pages_of: &[Vec<[usize; 2]>],
     shares: &[Vec<bool>],
+    caps: &[u32],
 ) -> (Vec<u64>, Vec<Option<Vec<u32>>>, u64) {
     let tile = PAGE as u64;
     let n = sizes.len();
-    let tiles_of = |i: usize| sizes[i].0.div_ceil(tile) as usize;
+    let full = |i: usize| sizes[i].0.div_ceil(tile) as usize;
+    // With on-demand mip tails a member maps only the tiles its pages cover (`mappable`).
+    let tiles_of = |i: usize| if whole[i] { full(i) } else { (caps[i] as usize).min(full(i)) };
     // The members in tiles over each page (a member's pages past its tiles
     // are not its).
     let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
@@ -1270,7 +1316,7 @@ mod overlap_tests {
         // Member 1 detached from shared guest page indices and `shares` cleared.
         let pages_of = vec![vec![[0, 0], [0, 1], [0, 2], [0, 3]], Vec::new()];
         let shares = vec![vec![false; 2]; 2];
-        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, &[4, 2]);
         let a = maps[0].as_ref().unwrap();
         let b = maps[1].as_ref().unwrap();
         assert_eq!(a.len(), 4);
@@ -1303,6 +1349,38 @@ mod tiled_layout_tests {
     }
 
     #[test]
+    fn on_demand_mip_tails_map_only_the_tiles_the_title_pages_cover() {
+        // Off (the default): every tile of the copy is mapped.
+        assert_eq!(mappable(16, 4, false), 16);
+        // On: the tiles the title gave pages for, and no more.
+        assert_eq!(mappable(16, 4, true), 4);
+        assert_eq!(mappable(4, 16, true), 4);
+        assert_eq!(mappable(0, 4, true), 0);
+        assert_eq!(mappable(16, 0, true), 0);
+    }
+
+    #[test]
+    fn on_demand_mip_tails_shrink_the_heap_and_each_map() {
+        const T: u64 = PAGE as u64;
+        let sizes = [(8 * T, T), (8 * T, T)];
+        let whole = [false, false];
+        let pages_of = vec![
+            vec![[0, 0], [0, 1]],
+            vec![[1, 0], [1, 1], [1, 2], [1, 3], [1, 4], [1, 5], [1, 6], [1, 7]],
+        ];
+        let shares = vec![vec![false; 2]; 2];
+        // Off: each copy maps all eight tiles: sixteen heap tiles.
+        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, &[8, 8]);
+        assert_eq!(maps[0].as_ref().unwrap().len(), 8);
+        assert_eq!(top, 16);
+        // On: the first copy, with two title pages, maps two, and the heap is six tiles smaller.
+        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, &[2, 8]);
+        assert_eq!(maps[0].as_ref().unwrap().len(), 2);
+        assert_eq!(maps[1].as_ref().unwrap().len(), 8);
+        assert_eq!(top, 10);
+    }
+
+    #[test]
     fn members_overlap_only_where_they_share_a_page() {
         let one = |size: u64, address: usize| Packed { size, alignment: 1, heap: 0, address };
         // A (8) shares with C (4); B (6) with none; D has no bytes.
@@ -1328,7 +1406,7 @@ mod tiled_layout_tests {
         let mut shares = vec![vec![false; 3]; 3];
         shares[0][1] = true;
         shares[1][0] = true;
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, &[2, 3, 1]);
         // The whole one on its own pages; 1 over its page, then on 0's
         // second tile (they share), then a new tile (not 2's).
         assert_eq!(offsets[0], 0);
@@ -1386,7 +1464,8 @@ mod tiled_layout_tests {
                     shares[i][j] = i != j && pages_of[i].iter().any(|p| pages_of[j].contains(p));
                 }
             }
-            let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+            let caps: Vec<u32> = sizes.iter().map(|s| s.0.div_ceil(T) as u32).collect();
+            let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, &caps);
             let mut on: Vec<Vec<usize>> = vec![Vec::new(); top as usize];
             for i in 0..n {
                 if whole[i] {

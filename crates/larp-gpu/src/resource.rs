@@ -16,6 +16,10 @@ use crate::object::{
     guid,
 };
 
+/// Small read-only textures packed into shared 64 KiB heaps (`LARP_SMALL_TEXTURES`, default
+/// off): a port of Victory Bogdy's `resource/small.rs`.
+mod small;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -2329,6 +2333,8 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    // Placed in a shared 64 KiB heap by `small` (not committed, resident).
+    let shared = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
@@ -2407,6 +2413,18 @@ fn host_texture(
                 }
             }
         }
+        // Small read-only textures share 64 KiB heaps instead of committing one
+        // each (`LARP_SMALL_TEXTURES`, default off): a port of Victory Bogdy's
+        // `resource/small.rs`.
+        if !pooled.get() && clear_value.is_none() && casts.is_empty() {
+            let state = D3D12_RESOURCE_STATES(
+                crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+            );
+            if let Some(t) = small::place(&host.device, &plain, state) {
+                shared.set(true);
+                return Ok(Some(t));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2450,6 +2468,7 @@ fn host_texture(
     // that is refused, made again resident, as before.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE
         && !pooled.get()
+        && !shared.get()
         && let Ok(Some(t)) = &made
         && !crate::residency::enqueue(&host.device, t)
     {
@@ -2459,8 +2478,9 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
+            // (One placed in the alias pool's heap is counted with the heap; a
+            // small one in its shared heap is counted at the heap.)
+            if !pooled.get() && !shared.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
             name(&t, !casts.is_empty());
