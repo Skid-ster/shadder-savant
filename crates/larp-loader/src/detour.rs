@@ -25,6 +25,15 @@
 //! Relative branches and calls cannot be displaced, nor can instructions
 //! another branch of the function jumps to.
 
+// `#[path]`: this stays a submodule of `detour`, declared in `lib.rs` already, so
+// no crate-root change is needed. The items are public but not yet re-exported
+// from `lib.rs` (which this patch does not touch): hence the allow.
+#[path = "prologue.rs"]
+#[allow(dead_code)]
+pub mod prologue;
+
+pub use prologue::{Entry, Prologue, PrologueError};
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,6 +59,24 @@ const REACH: usize = 0x6000_0000;
 /// Our pages and how much of each is used.
 static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// A slot of ours in a page within reach of `target`: its address. The slot
+/// stays used even if the caller then fails.
+fn reserve(target: usize) -> Result<usize, DetourError> {
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
+        }
+    };
+    let (page, used) = pages[index];
+    pages[index].1 = used + SLOT;
+    Ok(page + used)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DetourError {
     #[error("a detour displaces 5 to {MAX_DISPLACED} bytes and a patch as many as it replaces, not {0}")]
@@ -64,6 +91,8 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("the prologue at {0:#x} cannot be moved: {1}")]
+    Prologue(usize, PrologueError),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -97,18 +126,7 @@ pub unsafe fn detour(
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
         return Err(DetourError::OtherCode(target));
     }
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
-    let index = match pages.iter().position(serves) {
-        Some(index) => index,
-        None => {
-            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-            pages.push((page as usize, 0));
-            pages.len() - 1
-        }
-    };
-    let (page, used) = pages[index];
-    let relay = page + used;
+    let relay = reserve(target)?;
     let copy = relay + JUMP_LEN;
 
     let mut code = Vec::with_capacity(SLOT);
@@ -129,19 +147,96 @@ pub unsafe fn detour(
     let jump = i32::try_from(relay as i64 - (target + 5) as i64)
         .map_err(|_| DetourError::Reach(relay))?;
 
+    // SAFETY: the displaced bytes, by contract not running, are whole instructions.
+    unsafe { install(target, len, relay, &code, jump, original) }?;
+    tracing::trace!(
+        target = format_args!("{target:#x}"),
+        relay = format_args!("{relay:#x}"),
+        hook = format_args!("{hook:#x}"),
+        "detour: placed"
+    );
+    Ok(())
+}
+
+/// [`detour`] with the instructions it displaces decoded from the prologue of
+/// the function at `target` (whose end is `end`) instead of named by the
+/// caller: whole instructions of five bytes or more, with RIP-relative
+/// operands, stack operands and direct branches moved where they must be (see
+/// [`Prologue`]). What the prologue cannot be moved with is refused, and
+/// nothing is written.
+///
+/// # Safety
+/// `[target, end)` is a whole function of mapped code that starts at an
+/// instruction; `hook` has the function's signature and lives as long as the
+/// process; no thread is executing the prologue (detours go in before the
+/// title runs).
+#[allow(dead_code)] // not re-exported from lib.rs yet (this patch does not touch it)
+pub unsafe fn detour_prologue(
+    target: usize,
+    end: usize,
+    hook: usize,
+    original: &AtomicUsize,
+) -> Result<(), DetourError> {
+    if end.saturating_sub(target) < 5 {
+        return Err(DetourError::Length(end.saturating_sub(target)));
+    }
+    // SAFETY: mapped code, by contract.
+    let code = unsafe { std::slice::from_raw_parts(target as *const u8, end - target) };
+    let prologue = Prologue::decode(target, code, 5, Entry::Call)
+        .map_err(|e| DetourError::Prologue(target, e))?;
+    let len = prologue.len();
+    let relay = reserve(target)?;
+    let copy = relay + JUMP_LEN;
+    let mut bytes = Vec::with_capacity(SLOT);
+    bytes.extend_from_slice(&JUMP);
+    bytes.extend_from_slice(&(hook as u64).to_le_bytes());
+    prologue.emit(copy, &mut bytes).map_err(|e| DetourError::Prologue(target, e))?;
+    if bytes.len() + JUMP_LEN > SLOT {
+        return Err(DetourError::Length(bytes.len() + JUMP_LEN));
+    }
+    bytes.extend_from_slice(&JUMP);
+    bytes.extend_from_slice(&((target + len) as u64).to_le_bytes());
+    let jump = i32::try_from(relay as i64 - (target + 5) as i64)
+        .map_err(|_| DetourError::Reach(relay))?;
+    tracing::trace!(
+        target = format_args!("{target:#x}"),
+        relay = format_args!("{relay:#x}"),
+        hook = format_args!("{hook:#x}"),
+        reach = format_args!("{:#x?}", prologue.reach()),
+        calls = prologue.calls(),
+        "detour: prologue decoded"
+    );
+    // SAFETY: the prologue's bytes, by contract not running, are whole instructions.
+    unsafe { install(target, len, relay, &bytes, jump, original) }
+}
+
+/// Writes `code` (a relay and its copy) at the slot `relay`, publishes the
+/// copy in `original`, and puts the jump `jump` over the `len` bytes at
+/// `target`.
+///
+/// # Safety
+/// `relay` is a slot of ours reserved for `target` and `code` fits it; the
+/// `len` bytes at `target` are whole instructions no thread is executing.
+unsafe fn install(
+    target: usize,
+    len: usize,
+    relay: usize,
+    code: &[u8],
+    jump: i32,
+    original: &AtomicUsize,
+) -> Result<(), DetourError> {
     // SAFETY: our page, executable whenever a detour in it can run (other
     // slots of it may be running now); then the function's first bytes, by
     // contract, made writable for the jump and given their protection back.
     unsafe {
         let mut old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(page));
+        if VirtualProtect(relay as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(relay));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        VirtualProtect(relay as *const _, code.len(), PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-        pages[index].1 = used + SLOT;
-        original.store(copy, Ordering::Release);
+        original.store(relay + JUMP_LEN, Ordering::Release);
 
         if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err(DetourError::Protect(target));
@@ -154,12 +249,6 @@ pub unsafe fn detour(
         VirtualProtect(target as *const _, len, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
-    tracing::trace!(
-        target = format_args!("{target:#x}"),
-        relay = format_args!("{relay:#x}"),
-        hook = format_args!("{hook:#x}"),
-        "detour: placed"
-    );
     Ok(())
 }
 
@@ -171,18 +260,7 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     if let Some(jump) = aim(hook) {
         return Ok(jump);
     }
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
-    let index = match pages.iter().position(serves) {
-        Some(index) => index,
-        None => {
-            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-            pages.push((page as usize, 0));
-            pages.len() - 1
-        }
-    };
-    let (page, used) = pages[index];
-    let relay = page + used;
+    let relay = reserve(target)?;
     let jump = aim(relay).ok_or(DetourError::Reach(relay))?;
     let mut code = Vec::with_capacity(JUMP_LEN);
     code.extend_from_slice(&JUMP);
@@ -190,14 +268,13 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     // SAFETY: our page, executable whenever a detour in it can run.
     unsafe {
         let mut old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(page));
+        if VirtualProtect(relay as *const _, JUMP_LEN, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(relay));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        VirtualProtect(relay as *const _, JUMP_LEN, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
     }
-    pages[index].1 = used + SLOT;
     Ok(jump)
 }
 
@@ -334,35 +411,100 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
-    let at = {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
-        let index = match pages.iter().position(serves) {
-            Some(index) => index,
-            None => {
-                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-                pages.push((page as usize, 0));
-                pages.len() - 1
-            }
-        };
-        let (page, used) = pages[index];
-        // SAFETY: our page, executable whenever code in it can run.
-        unsafe {
-            let mut was = 0u32;
-            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
-                return Err(DetourError::Protect(page));
-            }
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+    let at = reserve(target)?;
+    // SAFETY: our page, executable whenever code in it can run.
+    unsafe {
+        let mut was = 0u32;
+        if VirtualProtect(at as *const _, stub.len(), PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return Err(DetourError::Protect(at));
         }
-        pages[index].1 = used + SLOT;
-        page + used
-    };
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len());
+        VirtualProtect(at as *const _, stub.len(), PAGE_EXECUTE_READ, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, stub.len());
+    }
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
     let mut new = vec![0x90u8; old.len()];
     new[0] = 0xE8;
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    /// A page of ours holding `code`, read and execute.
+    fn code_page(code: &[u8]) -> usize {
+        // SAFETY: a fresh allocation of ours.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as usize;
+            assert_ne!(page, 0);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            page
+        }
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    /// Calls the function as it was and adds one, so a test tells the hook ran.
+    unsafe extern "win64" fn hooked(rcx: usize) -> usize {
+        // SAFETY: the trampoline `detour_prologue` stored, with the function's signature.
+        let original = unsafe {
+            std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(
+                ORIGINAL.load(Ordering::Acquire),
+            )
+        };
+        // SAFETY: the function as it was.
+        (unsafe { original(rcx) }) + 1
+    }
+
+    #[test]
+    fn a_detour_finds_the_prologue_and_the_hook_runs_after_it() {
+        // sub rsp, 0x28; mov rax, rcx; add rsp, 0x28; ret
+        let function = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xC1, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        let at = code_page(&function);
+        // SAFETY: the page above holds a win64 function of one integer argument.
+        let call = |x| unsafe {
+            std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(at)(x)
+        };
+        assert_eq!(call(5), 5);
+        // SAFETY: the function just written, idle, starting with whole instructions.
+        unsafe {
+            detour_prologue(at, at + function.len(), hooked as *const () as usize, &ORIGINAL)
+        }
+        .unwrap();
+        assert_eq!(call(5), 6, "the hook ran after the moved prologue");
+        // SAFETY: the patched prologue: a five-byte jump then traps.
+        let entry = unsafe { std::slice::from_raw_parts(at as *const u8, 7) };
+        assert_eq!((entry[0], &entry[5..]), (0xE9, &[0xCC, 0xCC][..]));
+    }
+
+    #[test]
+    fn a_prologue_that_cannot_be_moved_is_refused_and_nothing_is_written() {
+        // push rbp; mov rbp, rsp; sub rsp, 0x28; mov rax, rcx; leave; ret
+        let function = [
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xC1, 0xC9, 0xC3,
+        ];
+        let at = code_page(&function);
+        let unused = AtomicUsize::new(0);
+        // SAFETY: the page above, idle.
+        let refused = unsafe {
+            detour_prologue(at, at + function.len(), hooked as *const () as usize, &unused)
+        };
+        assert!(matches!(
+            refused,
+            Err(DetourError::Prologue(_, PrologueError::Unsupported { at: 1, .. }))
+        ));
+        // SAFETY: the page above, untouched.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(at as *const u8, function.len()) },
+            function
+        );
+        assert_eq!(unused.load(Ordering::Relaxed), 0);
+    }
 }
