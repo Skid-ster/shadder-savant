@@ -164,9 +164,16 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
-    (l.figures, l.heaps)
+    let (figures, heaps) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        refresh_look(&mut l);
+        (l.figures, l.heaps)
+    };
+    // Outside the look's lock, as TEQUILA's watchdog: it takes its own.
+    if let Some(f) = figures {
+        watchdog_tick(f);
+    }
+    (figures, heaps)
 }
 
 fn refresh_look(l: &mut Look) {
@@ -188,10 +195,19 @@ fn refresh_look(l: &mut Look) {
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: clamped_budget(asked, system),
         system,
         used,
     })
+}
+
+/// The budget the layer goes by: the system's, or the launch's where it is
+/// lower (`--card-budget`). Never the launch's above the system's: a request
+/// for a larger card cannot raise what this card accounts to the process.
+/// (TEQUILA `tools/safeguards.rs` `clamp_runtime_request`: the clamp only
+/// lowers, never raises.)
+fn clamped_budget(asked: u64, system: u64) -> u64 {
+    if asked == 0 { system } else { system.min(asked) }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -723,6 +739,11 @@ pub fn ledger_on() -> bool {
 
 /// A `LARP_CARD_LEDGER` value: only `1` / `on` turn the ledger on.
 fn ledger_wanted(value: Option<&str>) -> bool {
+    flag_on(value)
+}
+
+/// A switch's value: only `1` / `on` turn it on.
+fn flag_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let v = v.trim();
         v == "1" || v.eq_ignore_ascii_case("on")
@@ -808,6 +829,112 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+/// The VRAM watchdog (`crates/tequila-gpu/src/cardmem.rs` `WatchdogState` in
+/// TEQUILA): the card's use past its budget, or little OS RAM left, for three
+/// checks in a row steps an escalation, at most once every
+/// [`Watchdog::COOLDOWN_MS`], up to [`Watchdog::STAGES`].
+///
+/// Pure: the caller passes the elapsed milliseconds, so a test can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Watchdog {
+    over_streak: u32,
+    stage: u8,
+    last_check: Option<u64>,
+    last_action: Option<u64>,
+}
+
+impl Watchdog {
+    pub(crate) const NEW: Watchdog = Watchdog { over_streak: 0, stage: 0, last_check: None, last_action: None };
+
+    /// The least time between two checks.
+    const CHECK_MS: u64 = 2_000;
+    /// Checks over in a row before an escalation.
+    const STREAK: u32 = 3;
+    /// The least time between two escalations.
+    const COOLDOWN_MS: u64 = 20_000;
+    /// The most stages. TEQUILA has three: the first lowers the kept-mip
+    /// cache's cap, then the texture detail goes down in two steps. This
+    /// layer's kept-mip cap is fixed once from `LARP_KEPT_MIPS_MB`
+    /// (`crate::mips` `kept_cap`) and its store already trims kept textures
+    /// by the card's target (`crate::mips` `Store::trim`), so the reachable
+    /// lever here is the texture detail: two stages.
+    pub(crate) const STAGES: u8 = 2;
+
+    /// Steps at `now_ms` (since a start); the new stage if it escalated.
+    pub(crate) fn step(&mut self, now_ms: u64, over_budget: bool) -> Option<u8> {
+        if self.last_check.is_some_and(|t| now_ms.saturating_sub(t) < Self::CHECK_MS) {
+            return None;
+        }
+        self.last_check = Some(now_ms);
+        if !over_budget {
+            self.over_streak = 0;
+            return None;
+        }
+        self.over_streak = self.over_streak.saturating_add(1);
+        if self.over_streak < Self::STREAK || self.stage >= Self::STAGES {
+            return None;
+        }
+        if self.last_action.is_some_and(|t| now_ms.saturating_sub(t) < Self::COOLDOWN_MS) {
+            return None;
+        }
+        self.stage += 1;
+        self.over_streak = 0;
+        self.last_action = Some(now_ms);
+        Some(self.stage)
+    }
+}
+
+/// The watchdog's state, and the start its milliseconds count from.
+static WATCHDOG: Mutex<Watchdog> = Mutex::new(Watchdog::NEW);
+static WATCHDOG_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Whether the VRAM watchdog runs: `LARP_CARD_WATCHDOG=1` (`on`), default off.
+pub fn watchdog_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = watchdog_wanted(std::env::var("LARP_CARD_WATCHDOG").ok().as_deref());
+        tracing::info!(on, "card memory: the VRAM watchdog (LARP_CARD_WATCHDOG, default off)");
+        on
+    })
+}
+
+/// A `LARP_CARD_WATCHDOG` value: only `1` / `on` turn the watchdog on.
+fn watchdog_wanted(value: Option<&str>) -> bool {
+    flag_on(value)
+}
+
+/// One look's watch: the card past its budget, or under 1 GB of OS RAM
+/// free, steps the watchdog and applies what the stage does. Default off
+/// ([`watchdog_on`]).
+fn watchdog_tick(f: Figures) {
+    if !watchdog_on() {
+        return;
+    }
+    let now = WATCHDOG_START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let vram_over = f.budget > 0 && f.used > f.budget;
+    let ram_over = crate::host::available_physical_ram().is_some_and(|avail| avail < (1024 << 20));
+    let action = {
+        let mut w = WATCHDOG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        w.step(now, vram_over || ram_over)
+    };
+    let Some(stage) = action else { return };
+    let level = match stage {
+        1 => texture_drop().saturating_add(1).min(MOST_TEXTURE_DROP),
+        _ => MOST_TEXTURE_DROP,
+    };
+    ask_texture_drop(level);
+    tracing::warn!(
+        stage,
+        vram_over,
+        ram_over,
+        used_mb = f.used >> 20,
+        budget_mb = f.budget >> 20,
+        level,
+        "memory safeguard: the card stayed past its budget; streamed textures {level} levels below the \
+         title's choice"
+    );
 }
 
 #[cfg(test)]
@@ -1004,6 +1131,72 @@ mod tests {
         }
         for on in ["1", "on", "ON", " 1 "] {
             assert!(ledger_wanted(Some(on)), "{on:?} turns it on");
+        }
+    }
+
+    // The clamp (`tools/safeguards.rs` `clamp_runtime_request` in TEQUILA): a
+    // launch may name a lower budget, never a higher one.
+    const EIGHT_GB: u64 = 8 << 30;
+
+    #[test]
+    fn a_launch_budget_never_raises_the_systems() {
+        assert_eq!(clamped_budget(0, EIGHT_GB), EIGHT_GB, "nothing asked: the system's");
+        assert_eq!(clamped_budget(4 << 30, EIGHT_GB), 4 << 30, "lower: the launch's");
+        assert_eq!(clamped_budget(EIGHT_GB, EIGHT_GB), EIGHT_GB, "equal: either");
+        assert_eq!(clamped_budget(16 << 30, EIGHT_GB), EIGHT_GB, "a preset for a larger card cannot raise it");
+        assert_eq!(clamped_budget(u64::MAX, EIGHT_GB), EIGHT_GB);
+    }
+
+    // The VRAM watchdog (`crates/tequila-gpu/src/cardmem.rs` `WatchdogState`).
+    #[test]
+    fn a_card_over_budget_for_three_checks_escalates_then_waits_twenty_seconds() {
+        let mut w = Watchdog::NEW;
+        assert_eq!(w.step(0, true), None, "one check");
+        assert_eq!(w.step(2_000, true), None, "two in a row");
+        assert_eq!(w.step(4_000, true), Some(1), "three in a row: the first stage");
+        assert_eq!(w.step(6_000, true), None, "the cooldown holds the next");
+        assert_eq!(w.step(22_000, true), None, "still inside the 20 s from 4 s");
+        assert_eq!(w.step(24_000, true), Some(2), "20 s after the first action");
+        assert_eq!(w.step(240_000, true), None, "no stage past the most");
+    }
+
+    #[test]
+    fn a_check_runs_at_most_every_two_seconds() {
+        let mut w = Watchdog::NEW;
+        assert_eq!(w.step(0, true), None);
+        assert_eq!(w.step(1_999, true), None, "inside the interval: no check, no streak");
+        assert_eq!(w.step(2_000, true), None, "the second check");
+        assert_eq!(w.step(4_000, true), Some(1), "the third");
+    }
+
+    #[test]
+    fn a_calm_card_never_escalates() {
+        let mut w = Watchdog::NEW;
+        for t in (0..600_000).step_by(2_000) {
+            assert_eq!(w.step(t, false), None, "at {t} ms");
+        }
+        assert_eq!(w.stage, 0);
+    }
+
+    #[test]
+    fn a_calm_check_resets_the_streak() {
+        let mut w = Watchdog::NEW;
+        assert_eq!(w.step(0, true), None);
+        assert_eq!(w.step(2_000, true), None);
+        assert_eq!(w.step(4_000, false), None);
+        assert_eq!(w.step(6_000, true), None, "the streak started again");
+        assert_eq!(w.step(8_000, true), None);
+        assert_eq!(w.step(10_000, true), Some(1));
+    }
+
+    #[test]
+    fn the_watchdog_is_off_unless_the_run_asks_for_it() {
+        assert!(!watchdog_wanted(None), "default off");
+        for off in ["0", "off", "OFF", "false", ""] {
+            assert!(!watchdog_wanted(Some(off)), "{off:?} leaves it off");
+        }
+        for on in ["1", "on", "ON", " 1 "] {
+            assert!(watchdog_wanted(Some(on)), "{on:?} turns it on");
         }
     }
 }
