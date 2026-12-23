@@ -195,6 +195,9 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+    /// Where its texels also go in title memory once a copy has run, for a
+    /// texture whose kind is listed in `LARP_TEXTURE_BACK` (`crate::copyback::texback`).
+    landing: Option<crate::copyback::texback::Landing>,
 }
 
 /// An item's block.
@@ -380,6 +383,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         );
     }
     let block = Block::make(total).ok_or("no read-back buffer")?;
+    let landing = crate::copyback::texback::Landing::new(this, &desc, block.data, block.size, footprint, rows);
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
@@ -390,6 +394,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
+        landing,
     });
     let data = k.data;
     {
@@ -519,6 +524,11 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 pub(super) fn ran(k: &Kept, frame: u64) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
+    // The copy has run: its texels also go where the title reads them when
+    // it reads the texture's memory (off unless LARP_TEXTURE_BACK lists them).
+    if let Some(landing) = &k.landing {
+        crate::copyback::texback::land(landing);
+    }
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);

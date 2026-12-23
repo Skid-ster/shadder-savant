@@ -51,6 +51,10 @@ use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
+/// Landing a texture's shader-written texels in title memory. Owned as
+/// `src/texback.rs`; declared here because `lib.rs` is outside this change.
+#[path = "texback.rs"]
+pub(crate) mod texback;
 
 macro_rules! once {
     ($($arg:tt)*) => {{

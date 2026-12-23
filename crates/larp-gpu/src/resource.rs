@@ -124,6 +124,12 @@ impl ResourceDesc {
     pub(crate) fn samples(&self) -> u32 {
         self.sample_count
     }
+
+    /// The texture's kind as `LARP_TEXTURE_BACK` names it: width, height,
+    /// format (`crate::copyback::texback`).
+    pub(crate) fn kind(&self) -> (u64, u32, u32) {
+        (self.width, self.height, self.format)
+    }
 }
 
 #[repr(C)]
