@@ -139,6 +139,48 @@ impl Cursor<'_> {
         }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
+
+    /// Copies the `bits`-bit payload at `pos` into `out` (empty, reused),
+    /// advancing past it: a byte at a time across packet boundaries, but runs
+    /// inside one packet in bulk.
+    fn payload_into(&mut self, bits: usize, out: &mut Vec<u8>) -> Option<()> {
+        while out.len() < bits / 8 {
+            let offset = self.pos % PACKET_BITS;
+            if offset == 0 || offset > PACKET_BITS - 8 {
+                out.push(self.bits(8)? as u8);
+                continue;
+            }
+            let count = (bits / 8 - out.len()).min((PACKET_BITS - offset) / 8);
+            let data = self.data.get(self.pos / 8..)?;
+            let shift = self.pos % 8;
+            if shift == 0 {
+                out.extend_from_slice(data.get(..count)?);
+            } else {
+                // Eight bytes at a time: one big-endian word shifted left, its
+                // low bits filled from the ninth byte; then byte pairs for the rest.
+                let src = data.get(..=count)?;
+                let low = 8 - shift;
+                let mut done = 0;
+                while done + 8 <= count {
+                    let word = u64::from_be_bytes(src[done..done + 8].try_into().ok()?);
+                    let next = u64::from(src[done + 8]) >> low;
+                    out.extend_from_slice(&((word << shift) | next).to_be_bytes());
+                    done += 8;
+                }
+                out.extend(
+                    src[done..]
+                        .windows(2)
+                        .map(|pair| (pair[0] << shift) | (pair[1] >> low)),
+                );
+            }
+            self.pos += 8 * count;
+        }
+        let tail = (bits % 8) as u32;
+        if tail != 0 {
+            out.push((self.bits(tail)? as u8) << (8 - tail));
+        }
+        Some(())
+    }
 }
 
 /// Reads the frame starting at bit `start` into `out` (cleared and reused),
@@ -206,13 +248,7 @@ fn read_frame_into_inner(
     }
     out.reserve(bits.div_ceil(8));
     cursor.pos = start;
-    for _ in 0..bits / 8 {
-        out.push(cursor.bits(8)? as u8);
-    }
-    let tail = (bits % 8) as u32;
-    if tail != 0 {
-        out.push((cursor.bits(tail)? as u8) << (8 - tail));
-    }
+    cursor.payload_into(bits, out)?;
     let end = cursor.pos;
     let (next, next_frame_index) = next_frame_indexed(data, start, end, known_index);
     Some((FrameMeta { bits, start, next }, next_frame_index))
@@ -2056,6 +2092,63 @@ mod tests {
             walked > 300 && crossings > 40 && seeks > 0,
             "{walked} frames, {crossings} crossings, {seeks} seeks"
         );
+    }
+
+    /// The bulk payload copy must produce exactly the bytes the bit-at-a-time
+    /// loop it replaced produced, for every length and packet crossing.
+    #[test]
+    fn payload_copy_matches_the_bit_reader() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let mut crossings = 0;
+        for _ in 0..300 {
+            let packets = 1 + rng.below(3);
+            let mut data: Vec<u8> = (0..packets * PACKET_BYTES + rng.below(8))
+                .map(|_| rng.next() as u8)
+                .collect();
+            // Valid headers keep reads going across packets instead of
+            // wandering off with a random skip.
+            for k in 0..packets {
+                data[k * PACKET_BYTES..][..4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+            }
+            let start = rng.below(data.len() as u64 * 8) as usize;
+            let bits = LENGTH_BITS as usize
+                + 1
+                + rng.below((PACKET_BITS + PACKET_BITS / 2) as u64) as usize;
+            // The byte-at-a-time copy this replaced.
+            let mut expected = Vec::new();
+            let mut old = Cursor {
+                data: &data,
+                pos: start,
+            };
+            let mut old_ok = true;
+            for _ in 0..bits / 8 {
+                match old.bits(8) {
+                    Some(byte) => expected.push(byte as u8),
+                    None => {
+                        old_ok = false;
+                        break;
+                    }
+                }
+            }
+            if old_ok && bits % 8 != 0 {
+                match old.bits((bits % 8) as u32) {
+                    Some(tail) => expected.push((tail as u8) << (8 - bits % 8)),
+                    None => old_ok = false,
+                }
+            }
+            let mut actual = Vec::new();
+            let mut cursor = Cursor {
+                data: &data,
+                pos: start,
+            };
+            let ok = cursor.payload_into(bits, &mut actual).is_some();
+            assert_eq!(ok, old_ok, "start {start}, bits {bits}");
+            if ok {
+                assert_eq!(actual, expected, "start {start}, bits {bits}");
+                crossings += usize::from(start / PACKET_BITS != (start + bits - 1) / PACKET_BITS);
+            }
+        }
+        assert!(crossings > 20, "{crossings} crossings");
     }
 
     #[test]
