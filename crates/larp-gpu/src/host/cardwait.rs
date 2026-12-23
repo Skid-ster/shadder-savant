@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,9 +56,18 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
             return;
         }
         if result != WAIT_TIMEOUT {
+            // SAFETY: the wait just failed on this thread. The last error is
+            // read here, before logging or any other call can overwrite it.
+            let error = unsafe { GetLastError() };
+            tracing::error!(
+                what,
+                wait_result = format_args!("{:#x}", result.0),
+                win32_error = error.0,
+                "card wait: WaitForSingleObject failed"
+            );
             super::fail(format_args!(
-                "card wait for {what} failed ({:#x})",
-                result.0
+                "card wait for {what} failed ({:#x}, win32 error {})",
+                result.0, error.0
             ));
         }
         // SAFETY: a plain query on the live device.
@@ -85,5 +94,44 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         {
             on_slow();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{ERROR_INVALID_HANDLE, HANDLE};
+
+    fn panic_with(text: &str) -> ! {
+        panic!("{text}")
+    }
+
+    /// A wait that failed is not one whose time ran out: the Win32 error is
+    /// named, and the caller hears of it at once instead of waiting out
+    /// `LARP_CARD_WAIT_BOUND_S`.
+    #[test]
+    fn a_failed_wait_is_not_a_timeout() {
+        super::super::on_failure(panic_with);
+        // SAFETY: a null handle is invalid on purpose: the wait fails with
+        // ERROR_INVALID_HANDLE instead of timing out.
+        let failed = std::panic::catch_unwind(|| {
+            wait(HANDLE(std::ptr::null_mut()), "test wait", || {});
+        });
+        let text = match failed {
+            Ok(()) => panic!("a failed wait returned as if it had been signaled"),
+            Err(payload) => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .expect("the failure text"),
+        };
+        assert!(
+            text.contains(&ERROR_INVALID_HANDLE.0.to_string()),
+            "the failure must name the Win32 error, got: {text}"
+        );
+        assert!(
+            !text.contains("LARP_CARD_WAIT_BOUND_S") && !text.contains("exceeded"),
+            "a failed wait must not read as a timeout: {text}"
+        );
     }
 }
