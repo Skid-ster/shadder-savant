@@ -1318,7 +1318,14 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+#[path = "audio/device.rs"]
+mod device;
+#[path = "audio/telemetry.rs"]
+pub(super) mod telemetry;
+
 pub(crate) fn module() -> HleModule {
+    telemetry::install();
+    device::install();
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],
