@@ -3524,6 +3524,103 @@ fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unorde
     ok
 }
 
+/// Whether a shader view may name `desc`'s dimension on a texture of `d`'s
+/// dimension, rewriting it into the host's form when the console's has none:
+/// a 3D texture viewed as 2D or 2D array becomes the 3D view of the mip
+/// (the host's 3D shader view has no W fields: it reads the whole W extent,
+/// so the slice selection is a documented gap); a 2D texture viewed as 1D
+/// becomes the 2D view of the same mip range; a view whose dimension the
+/// texture's can be is left as it is; any other is refused (false), as
+/// creating it would start a device removal.
+fn srv_shape(d: &D3D12_RESOURCE_DESC, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool {
+    let view = desc.ViewDimension;
+    let matches = match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => view == D3D12_SRV_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => matches!(
+            view,
+            D3D12_SRV_DIMENSION_TEXTURE2D
+                | D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+                | D3D12_SRV_DIMENSION_TEXTURE2DMS
+                | D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
+                | D3D12_SRV_DIMENSION_TEXTURECUBE
+                | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            matches!(view, D3D12_SRV_DIMENSION_TEXTURE1D | D3D12_SRV_DIMENSION_TEXTURE1DARRAY)
+        }
+        D3D12_RESOURCE_DIMENSION_BUFFER => view == D3D12_SRV_DIMENSION_BUFFER,
+        _ => false,
+    };
+    if matches {
+        return true;
+    }
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        if !matches!(view, D3D12_SRV_DIMENSION_TEXTURE2D | D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+            once!(
+                dimension = view.0,
+                "shader view: a 3D texture viewed as this dimension has no host equivalent, left null"
+            );
+            return false;
+        }
+        let depth = u32::from(d.DepthOrArraySize).max(1);
+        // SAFETY: reading only the union member matching the dimension.
+        let (mip, first, span) = unsafe {
+            if view == D3D12_SRV_DIMENSION_TEXTURE2D {
+                let v = desc.Anonymous.Texture2D;
+                (v.MostDetailedMip, 0, 1)
+            } else {
+                let v = desc.Anonymous.Texture2DArray;
+                (v.MostDetailedMip, v.FirstArraySlice, v.ArraySize)
+            }
+        };
+        if first >= depth {
+            once!(
+                first,
+                depth,
+                "shader view: the 2D slice named is past the 3D texture's depth, left null"
+            );
+            return false;
+        }
+        // The host 3D shader view names a mip only: the W span the title's
+        // 2D (array) view selected has no field, so the shader reads the
+        // whole W extent of the mip (the documented gap).
+        let span = span.min(depth - first);
+        if first != 0 || span != 1 {
+            once!(
+                first,
+                span = span,
+                mip,
+                "shader view: a 2D (array) slice of a 3D texture is read as the whole W extent, the documented gap"
+            );
+        }
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+            MostDetailedMip: mip,
+            MipLevels: 1,
+            ResourceMinLODClamp: 0.0,
+        };
+        return true;
+    }
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && view == D3D12_SRV_DIMENSION_TEXTURE1D {
+        // SAFETY: reading only the union member matching the dimension.
+        let v = unsafe { desc.Anonymous.Texture1D };
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+            MostDetailedMip: v.MostDetailedMip,
+            MipLevels: v.MipLevels,
+            PlaneSlice: 0,
+            ResourceMinLODClamp: v.ResourceMinLODClamp,
+        };
+        return true;
+    }
+    once!(
+        dimension = view.0,
+        resource = d.Dimension.0,
+        "shader view: this dimension on this texture dimension has no host equivalent, left null"
+    );
+    false
+}
+
 /// A view's description as dwords.
 pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     let mut words = [0u32; 10];
@@ -3824,6 +3921,11 @@ fn make_inner(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                if let Some(d) = desc.as_mut()
+                    && !srv_shape(&shape, d)
+                {
+                    return None;
+                }
                 if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
@@ -4019,6 +4121,11 @@ fn make_event_found(
     let mut desc = srv_desc(&words);
     // SAFETY: the hosted texture stays live through descriptor construction.
     let shape = unsafe { texture.GetDesc() };
+    if !srv_shape(&shape, &mut desc) {
+        #[cfg(feature = "diagnostics")]
+        crate::nullviews::made(crate::nullviews::REFUSED);
+        return None;
+    }
     if !fits(&shape, Some(&mut desc.Format), false, &[]) || !in_texture_desc(&shape, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
@@ -4564,6 +4671,106 @@ mod tests {
         assert!(!in_texture_desc(&shape, &uav, 2, true));
         shape.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
         assert!(!fits(&shape, Some(&mut format), false, &[]));
+    }
+
+    #[test]
+    fn cross_dimension_shader_views_take_the_host_shape() {
+        let volume = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 6,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        // A 2D array of a 3D texture: the mip named becomes the 3D view's mip.
+        let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 2,
+                    MipLevels: 1,
+                    FirstArraySlice: 4,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        assert!(srv_shape(&volume, &mut view));
+        assert_eq!(view.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE3D);
+        // SAFETY: the member the dimension names.
+        let v3 = unsafe { view.Anonymous.Texture3D };
+        assert_eq!(v3.MostDetailedMip, 2);
+        assert_eq!(v3.MipLevels, 1);
+
+        // A plain 2D view of the 3D texture is its top slice.
+        view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 1,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        assert!(srv_shape(&volume, &mut view));
+        assert_eq!(view.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE3D);
+
+        // A slice past the depth has nothing to view.
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+            FirstArraySlice: 6,
+            ArraySize: 1,
+            ..Default::default()
+        };
+        assert!(!srv_shape(&volume, &mut view));
+
+        // A 2D texture viewed as 1D keeps its mip range in the 2D form.
+        let plane = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            ..Default::default()
+        };
+        view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MostDetailedMip: 3,
+                    MipLevels: 1,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+            ..Default::default()
+        };
+        assert!(srv_shape(&plane, &mut view));
+        assert_eq!(view.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+        // SAFETY: the member the dimension names.
+        let v2 = unsafe { view.Anonymous.Texture2D };
+        assert_eq!(v2.MostDetailedMip, 3);
+        assert_eq!(v2.MipLevels, 1);
+        assert_eq!(v2.PlaneSlice, 0);
+
+        // A matching shape passes untouched.
+        assert!(srv_shape(&plane, &mut view));
+
+        // A cube view of a 1D texture has no host equivalent.
+        let line = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            ..Default::default()
+        };
+        let mut cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            ..Default::default()
+        };
+        assert!(!srv_shape(&line, &mut cube));
     }
 
     #[test]
