@@ -402,10 +402,10 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// Then its bytes, which of its places hold a page, whether it was committed
+/// whole, and whether it is the alias pool's ([`alias_pool_pages`]): a view
+/// of such a section is not committed when it is mapped.
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -446,9 +446,9 @@ pub fn alias_pool_pages(count: usize) {
         //   by another library in the process is committed as well, and
         //   warned of below as the pool's: the address it names tells);
         // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
+        // - a view of any other section is committed (`commit`) before the
+        //   change that maps it ends, or the view is taken away again
+        //   (whether the section is reserved by policy or by fallback);
         // - during a change, a fault inside it is waited out by
         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
         //   after this one (at the first change; this one before the title
@@ -686,6 +686,33 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether physical sections are made reserved and their pages committed as
+/// their views are mapped (`LARP_XMEM_LAZY_COMMIT=1`; off by default in this
+/// tree until an in-game run proves it).
+///
+/// A section committed whole is charged to the system commit limit when it
+/// is made: the title asks for 6.1 GiB at a time, and a busy host may not
+/// have it (errors 1450, 1455). Reserved, a page costs only once it is
+/// mapped, and `commit` marks it committed in the section for every view.
+fn lazy_commit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_XMEM_LAZY_COMMIT").ok().is_some_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+        })
+    })
+}
+
+/// Whether an allocation is made reserved rather than committed whole: the
+/// alias pool always (its views stay uncommitted, [`alias_pool_pages`]), and
+/// any section unless lazy commit is off or something reads it in place
+/// (in-place GPU access opens the section as a heap, which needs it whole;
+/// our tree has no such reader, so `inplace_needs_whole` is `false` here:
+/// upstream `larp-gpu/src/inplace.rs:58-60`).
+fn reserve_section(pool: bool, lazy_commit: bool, inplace_needs_whole: bool) -> bool {
+    pool || (lazy_commit && !inplace_needs_whole)
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -700,12 +727,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // A pagefile-backed section of `size` bytes. Ordinary reserved sections
+    // commit as their views are mapped (`commit`). In-place GPU access needs
+    // the whole section committed, and Windows charges that at creation, so
+    // fall back to committing views if the host denies it (errors 1450,
+    // 1455).
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -720,9 +746,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let used_sec_commit = !reserve_section(pool, lazy_commit_on(), false);
+    if !pool && !used_sec_commit {
+        static LOG_POLICY: std::sync::Once = std::sync::Once::new();
+        LOG_POLICY.call_once(|| {
+            tracing::info!("xmem: physical sections use lazy commit-on-map");
+        });
+    }
+    let mut handle = make(if used_sec_commit { SEC_COMMIT } else { SEC_RESERVE });
+    let whole = !pool && used_sec_commit && !handle.is_null();
+    if used_sec_commit && handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -745,7 +778,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), whole, pool));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1276,7 +1309,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
+    if slice.section.4 || slice.section.5 {
         return true;
     }
     let committed = &slice.section.1;
@@ -1670,6 +1703,83 @@ mod placeholder_tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    /// A non-pool section is reserved when the policy reserves it, not
+    /// committed whole: no page is committed until a view of it is mapped,
+    /// and what is written through one view is there through the next.
+    #[test]
+    fn physical_sections_commit_on_map_and_survive_remapping() {
+        let mut pages = [0; 2];
+        let mut count = pages.len();
+        assert_ne!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 0);
+        assert_eq!(count, pages.len());
+        let section = physical().pages[&pages[0]].section.clone();
+        assert!(!section.5, "a plain allocation is not the alias pool");
+        let reserve = reserve_section(false, lazy_commit_on(), false);
+        assert_eq!(section.4, !reserve, "a section is committed whole only when not reserved");
+        assert_eq!(
+            section.1[0].load(Ordering::Acquire),
+            if section.4 { u64::MAX } else { 0 },
+            "every page of a section committed whole is committed; a reserved one starts with none"
+        );
+
+        // SAFETY: reserves a new one-page placeholder for a physical view.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+        // Mapping committed the page in the section.
+        assert_eq!(section.1[0].load(Ordering::Acquire) & 1, 1, "mapping commits the page");
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: the query writes into the sized info structure.
+        assert_ne!(
+            unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) },
+            0
+        );
+        assert_eq!(info.State, MEM_COMMIT, "the mapped view is committed before its first read");
+        // SAFETY: the view is committed read-write for a full page.
+        unsafe { at.cast::<u32>().write(0x1234_abcd) };
+        assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+        assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+        // SAFETY: the mapped view of the same section page is committed.
+        assert_eq!(unsafe { at.cast::<u32>().read() }, 0x1234_abcd);
+        assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+        physical().placeholders.forget(at as usize, PAGE);
+        // SAFETY: unmapping restored the placeholder; release it.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        assert_ne!(XMemFreePhysicalPages(count, pages.as_ptr()), 0);
+    }
+
+    /// The pool is always reserved; otherwise lazy commit reserves unless a
+    /// reader needs the section whole.
+    #[test]
+    fn physical_section_commit_policy() {
+        for (pool, lazy_commit, inplace_needs_whole, reserve) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, true),
+            (false, true, true, false),
+            (true, false, false, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, true),
+        ] {
+            assert_eq!(
+                reserve_section(pool, lazy_commit, inplace_needs_whole),
+                reserve,
+                "pool={pool} lazy={lazy_commit} inplace={inplace_needs_whole}"
+            );
+        }
     }
 }
 
