@@ -32,6 +32,7 @@ mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod pix3;
+mod writeback;
 mod made;
 mod heaps;
 mod refill;
